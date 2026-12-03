@@ -24,7 +24,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn backend.server:app --host 127.0.0.1 --port 8000
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. This is a local single-user app with neither remote access nor multi-tenant authentication. Jobs and uploaded originals are saved in `data/`; `FOOTBALL_DATA` overrides that location. A process restart interrupts an active analysis job. Sources remain available in the job directory for a fresh run. The default local upload cap is 20 GiB. Analysis uploads a copy. Review-only playback uses a local browser object URL.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. This is a local single-user app with neither remote access nor multi-tenant authentication. Jobs, resumable upload sessions and uploaded originals are saved in `data/`; `FOOTBALL_DATA` overrides that location. On restart, queued work is resubmitted; a job that was running is marked interrupted and can be retried. The Source panel exposes cancel and retry controls, and terminal jobs can be deleted. Retention cleanup defaults to seven days. The default local upload cap is 20 GiB and large local files upload in resumable chunks. Analysis uploads a copy. Review-only playback uses a local browser object URL.
 
 ## Review and edit
 
@@ -39,13 +39,13 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. This
 - **Veo match page:** paste the match URL to associate it with the workspace, then open the match in Veo. Attach the authorized Follow Cam MP4 export for analysis and drawings.
 - **YouTube:** paste a video, Shorts, or youtu.be URL to preview it in the official embedded player, subject to the video's embedding settings. Attach a copy you are authorized to use for frame analysis. The workspace does not download the YouTube stream.
 - **Direct video URL:** open an HTTP(S) link whose path ends in MP4, M4V, MOV, WebM or MKV for browser playback. **Generate timeline** reads a direct URL only when the host permits cross-origin downloads. Direct URL downloads are limited to 512 MB; for larger footage or a host that blocks downloads, attach a local copy. Browser codec support still applies.
-- **Local file:** attach an authorized download or original recording. Source descriptions and links can accompany exported timelines. Signed query strings from direct video URLs are omitted.
+- **Local file:** attach an authorized download or original recording. Local uploads are resumable and can exceed the direct-URL limit. Source descriptions and links can accompany exported timelines. Signed query strings from direct video URLs are omitted.
 
 ## LLM coach
 
 Open **LLM coach**. Choose local llama.cpp/llama-swap, NVIDIA NIM, OpenRouter, or a custom OpenAI-compatible provider. Enter the API base URL up to `/v1` (or the provider's equivalent prefix), add a key if required, and choose **Load models** or enter a model ID manually. Write an analysis prompt and choose **Run prompt**. With no timeline evidence the response can plan an analysis. From a timeline, the request includes a summary of the selected sequence, evidence IDs, measurements where available and coach-authored annotations. Report evidence links seek to source time. An LLM does not decode a Veo watch page or create measurements.
 
-The provider receives the prompt, source description and compact evidence summary, without attached footage. A key is used for the current browser session and forwarded by the local server to the selected provider. It is not stored in timelines or on disk. Keep the API bound to loopback and use HTTPS for cloud providers. Local HTTP may be used for a trusted LAN llama.cpp endpoint.
+The provider receives the prompt, source description and compact evidence summary, without attached footage. A key is used for the current browser session and forwarded by the local server to the selected provider. It is not stored in timelines or on disk, and audit records redact credential-shaped fields and bearer tokens. The server applies an egress policy: loopback HTTP, public HTTPS, and explicitly configured LAN hosts are allowed; private, link-local and metadata addresses are refused unless the host is listed. Keep the API bound to loopback and use HTTPS for cloud providers. Local HTTP may be used for a trusted LAN llama.cpp endpoint.
 
 ### Windows CUDA vision server
 
@@ -83,7 +83,7 @@ Optional `--options settings.json` accepts `title`, `offset` (ms), `sampleHz`, `
 
 ## Current implementation boundary
 
-The synchronized player, manual tactical editor, keyframe motion, JSON import/export, player reports and local CPU analysis workflow are implemented. The application does not yet deliver validated automatic calibration on moving Veo Follow Cam, automatic tactical judgment and event classification, reliable jersey re-identification, or automatically reconstructed 3D ball travel. The optional YOLO adapter requires separate weights and field validation. Multi-match accuracy, full-match scale and production deployment have not been verified. This is a runnable local build, with the supplied sample used only for regression.
+The synchronized player, manual tactical editor, keyframe motion, JSON import/export, player reports and local CPU analysis workflow are implemented. Persistent jobs, resumable local uploads, cancellation/retry, retention cleanup, sampled source identity, request/storage limits, provider egress checks and an append-only audit log are implemented. The application does not yet deliver validated automatic calibration on moving Veo Follow Cam, automatic tactical judgment and event classification, reliable jersey re-identification, or automatically reconstructed 3D ball travel. The optional YOLO adapter requires separate weights and field validation. Multi-match accuracy, full-match scale, browser automation coverage and production deployment have not been verified. This is a runnable local build, with the supplied sample used only for regression.
 
 ## Build and checks
 
@@ -91,8 +91,12 @@ The synchronized player, manual tactical editor, keyframe motion, JSON import/ex
 npm ci
 npm test
 npm run build
-python -m compileall -q backend
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -p "test_*.py"
+python tools/run_checks.py
 ```
+
+`tools/run_checks.py` runs the Python and Node suites, the production build, a CLI analysis of the synthetic fixture and manifest generation, then writes `reports/checks.json`. `tools/build_manifest.py` records source, media and timeline digests, configured limits, model licences and footage permissions. Missing permissions or licences are explicit limitations, never implied approval; only pass `--metadata` for records you can substantiate. The workflow in `.github/workflows/ci.yml` runs the same gate on Ubuntu and Windows and uploads the reports.
 
 See [Timeline format](TIMELINE.md) for the format consumed by the player. Build an offline review player with `python make_standalone.py Football_Studio_Player.html` after the frontend build. Regenerate the synthetic example with `python tools/make_demo.py` and FFmpeg on PATH. Use the application server for automatic detection.
 

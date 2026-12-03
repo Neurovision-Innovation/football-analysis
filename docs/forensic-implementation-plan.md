@@ -38,6 +38,27 @@
 | S5 coaching workflow | Add player/role comparisons with coverage and dwell time, one-click bookmarks, virtual clip ranges, team views, reliable report exports, and chunked event/track APIs. Include provenance and uncertainty in PDF/HTML and JSON. | A coach can open an unseen authorized match, seek evidence, edit cues, export/reopen and reproduce report totals. During long-match testing record memory, playback latency and annotation alignment without loading unnecessary segments. |
 | S6 release | Harden installation and checks across Windows CPU/CUDA and Linux. Add failure recovery, reproducible deployment, fixture separation, and upgrade compatibility from timelines v1/v2. | Clean checkout on both OS families. Confirm unchanged text-only and offline review paths. Require real evidence receipts for product claims. Keep fixture and live-provider results clearly labeled. |
 
+## Delivery status on `feature/forensic-hardening`
+
+This section records what the branch actually verifies. It is not a release certificate.
+
+**Implemented and checked locally**
+
+- **S0 reproducible baseline:** `tools/run_checks.py` runs Python compilation and tests, the Node tests, the production build, CLI analysis of `tests/fixtures/synthetic.mp4` and manifest generation, then writes `reports/checks.json`. `.github/workflows/ci.yml` runs the same gate on Ubuntu and Windows and uploads the reports. The local evidence is 61 Python tests, 17 Node tests, a successful build and a schema-valid CLI timeline.
+- **S0 provenance:** `tools/build_manifest.py` records source-file digests, git revision/dirty state, fixture media and timeline digests, timeline source identity, configured limits, model digests/licences and footage permissions. Missing permission or licence is an explicit limitation. Credential-shaped fields are redacted. `tests/fixtures/provenance.json` labels the synthetic fixture as a regression input, not match footage.
+- **S0 trust limits:** request-size caps apply to declared and streamed bodies; storage and pending-job budgets are enforced; provider egress allows loopback HTTP, public HTTPS and explicit LAN hosts while refusing private/link-local/metadata targets; audit records redact secrets.
+- **S1 durable jobs:** jobs persist as atomic `job.json` records with a legal state machine. The single worker supports cancellation. Retry is limited to failed, cancelled or interrupted jobs. Startup marks an orphaned running job interrupted, resubmits queued jobs when the source still exists, and reports a missing source instead of leaving work stuck. Terminal retention cleanup removes only expired job directories.
+- **S1 resumable ingest:** upload sessions persist acknowledged offsets and a running SHA-256 across restarts. The client sends chunked `Content-Range` requests, retries a transient chunk failure and resumes from the server offset. Completion verifies size and digest before creating a job. Abort and expiry remove partial bytes.
+- **S1 source identity:** Python and JavaScript share the `sha256-sampled-v1` algorithm (whole file up to 3 MiB; head/middle/tail samples above that). Timelines carry an optional sampled fingerprint. The UI fails closed on a same-size mismatch: overlays and cue edits stay blocked until the operator explicitly acknowledges the wrong attachment. Missing identity is reported as unknown, not verified.
+
+**Still external or incomplete**
+
+- Real Veo and non-Veo footage, written footage permissions, long continuous ingest and production-scale storage behavior were not exercised.
+- Calibrated tracking quality, held-out reprojection error, model precision/recall/ID switches, ball tracking, CUDA latency and target-GPU context behavior remain unmeasured. No model weights are committed.
+- Browser automation is not in CI; the Node suite covers pure client logic, upload ranges and upload error handling, not full playback in a real browser.
+- Multi-tenant authentication, per-user project isolation and remotely shared deployment remain unimplemented. The supported boundary is one local user on loopback.
+- S2-S6 acceptance gates in the table above are not closed by this branch.
+
 ## Prompt for OpenCode or Freebuff
 
 Open the repository root and read this document and `README.md`. In Freebuff, run `freebuff` and paste the block below. In OpenCode, paste the block in an interactive session or start with `opencode run 'Read docs/forensic-implementation-plan.md and execute its coding-agent brief.'`.
