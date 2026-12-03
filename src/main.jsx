@@ -1,0 +1,523 @@
+import React,{useEffect,useMemo,useRef,useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {activeCues,emptyTimeline,importTimeline,KINDS,mediaTime,sourceTime,validate} from './timeline';
+import {canvasPoint,paint,paintHeat} from './draw';
+import './style.css';
+
+const demoFile='synthetic';
+const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true};
+const pointsNeeded={attack:2,defence:2,buildup:2,recovery:2,transition:2,pass:2,lane:2,
+  space:3,hole:3,highlight:1,tag:1,ball:1,phase:0,calibrate:4};
+const initialSetup={teamA:'Team A',teamB:'Team B',colorA:'#101923',colorB:'#f9d45f',length:105,width:68,
+  sampleHz:6,classify:false,calStart:0,calEnd:15};
+
+function format(ms, precise=false) {
+  const value=Math.max(0,ms/1000);
+  const minutes=String(Math.floor(value/60)).padStart(2,'0');
+  const sec=String(Math.floor(value%60)).padStart(2,'0');
+  return minutes+':'+sec+(precise?'.'+String(Math.floor(value%1*10)):'');
+}
+
+function exportJson(data) {
+  const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;
+  a.download=data.title.replace(/[^\p{L}\p{N}]+/gu,'-').slice(0,70)+'.timeline.json';
+  a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+
+function stats(data,id) {
+  const seen=new Set(), cells=new Map();
+  let max=null, valid=0, measured=0, distance=0;
+  let previous=null;
+  const rows=data.segments.flatMap(s=>s.frames.filter(f=>s.start<=f.t&&f.t<s.end)).sort((a,b)=>a.t-b.t);
+  for(const f of rows) {
+    if(seen.has(f.t)) continue;
+    seen.add(f.t);
+    const p=f.players[id];
+    if(!p) {previous=null;continue;}
+    valid++;
+    if(Number.isFinite(p.speed)) max=Math.max(max??0,p.speed);
+    if(p.pitch && previous && f.t-previous.t<=300 && f.shot===previous.shot) {
+      const dt=(f.t-previous.t)/1000;
+      const d=Math.hypot(p.pitch[0]-previous.point[0],p.pitch[1]-previous.point[1]);
+      if(d/dt<=11) {distance+=d;measured+=dt;}
+    }
+    previous=p.pitch?{point:p.pitch,t:f.t,shot:f.shot}:null;
+    if(p.pitch) {
+      const key=p.pitch.map(n=>Math.floor(n/3)).join(',');
+      const cell=cells.get(key) || {point:p.pitch,weight:0};
+      cell.weight++;
+      cells.set(key,cell);
+    }
+  }
+  return {max,valid,measured,distance,cells:[...cells.values()]};
+}
+
+function Report({data,onIdentity}) {
+  const actorList=Object.keys(data.actors);
+  const [actor,setActor]=useState(actorList[0]??'');
+  const selected=Object.hasOwn(data.actors,actor)?actor:actorList[0];
+  const canvas=useRef();
+  const result=useMemo(()=>stats(data,selected),[data,selected]);
+  useEffect(()=>{
+    if(!canvas.current)return;
+    const show=()=>paintHeat(canvas.current,data,result.cells);
+    show();
+    const observer=new ResizeObserver(show);observer.observe(canvas.current);
+    return ()=>observer.disconnect();
+  },[data,result]);
+  return <section className="card report">
+    <div className="panel-title"><div><h2>Player analysis</h2><p>{data.title}</p></div><button onClick={()=>window.print()}>Print report</button></div>
+    <div className="report-grid"><div>
+      <label className="field">Select player<select value={selected??''} onChange={e=>setActor(e.target.value)}>
+        {!actorList.length&&<option value="">No tracks available</option>}
+        {actorList.map(id=><option key={id} value={id}>{data.actors[id].shirt!=null?'#'+data.actors[id].shirt+' · ':''}{data.actors[id].label??id}</option>)}
+      </select></label>
+      {selected&&<label className="field">Verified shirt number
+        <input aria-label="Verified shirt number" type="number" min="0" max="999" step="1"
+          value={data.actors[selected].shirt??''}
+          onChange={e=>onIdentity(selected,e.target.value)}/>
+      </label>}
+      <dl><dt>Peak observed speed</dt><dd>{result.max==null?'Unavailable':result.max.toFixed(1)+' km/h'}</dd>
+        <dt>Accepted track distance</dt><dd>{result.measured?result.distance.toFixed(1)+' m':'Unavailable'}</dd>
+        <dt>Linked metric observations</dt><dd>{result.measured.toFixed(1)} s</dd>
+        <dt>Track observations</dt><dd>{result.valid}</dd></dl>
+      <p className="muted">{data.coverage}</p>
+    </div><div><h3>Observed positions</h3><canvas ref={canvas} className="heat" aria-label="Player heat map"/>
+      <p className="muted">{result.cells.length?'Heat intensity represents the number of accepted position samples.':'Metric position samples are unavailable.'}</p>
+    </div></div>
+  </section>;
+}
+
+function Studio() {
+  const [data,setData]=useState(null), [segmentId,setSegment]=useState(null), [demo,setDemo]=useState(false);
+  const [media,setMedia]=useState(null), [file,setFile]=useState(null), [offset,setOffset]=useState(0);
+  const [layers,setLayers]=useState(baseLayers), [playing,setPlaying]=useState(false);
+  const [rate,setRate]=useState(1), [muted,setMuted]=useState(false), [time,setTime]=useState(0);
+  const [notice,setNotice]=useState(''), [job,setJob]=useState(''), [busy,setBusy]=useState(false);
+  const [tab,setTab]=useState('review'), [setup,setSetup]=useState(initialSetup);
+  const [calibration,setCalibration]=useState(null), [drawing,setDrawing]=useState(null);
+  const [selection,setSelection]=useState(null), [editor,setEditor]=useState(null);
+  const [detector,setDetector]=useState(null);
+  const video=useRef(), videoCanvas=useRef(), radar=useRef(), overlayInput=useRef(), mediaInput=useRef();
+  const seekNext=useRef(null), frameTime=useRef(null), mediaRequest=useRef(0), polling=useRef(0), lastUpdate=useRef(0);
+  const newFile=useRef(null);
+  const segment=data?.segments.find(s=>s.id===segmentId)??data?.segments[0];
+  const cues=segment?.cues??[];
+  const phase=segment?activeCues(segment,time).filter(c=>c.kind==='phase').at(-1):null;
+  const source=demo?(window.footballDemo?.media[demoFile]??'/demo/'+demoFile+'.mp4'):media;
+  const selected=cues.find(c=>c.id===selection);
+  const renderState=useRef();
+  renderState.current={data,segment,layers,drawing,source,demo,offset};
+
+  function render(t) {
+    const s=renderState.current;
+    if(!s?.data||!s.segment)return;
+    for(const [ref,view] of [[videoCanvas,'video'],[radar,'radar']]){
+      if(ref.current)paint(ref.current,s.data,s.segment,t,view,s.layers,s.drawing);
+    }
+  }
+
+  function postTime(t,force=false) {
+    frameTime.current=t;
+    render(t);
+    const clock=performance.now();
+    if(force||clock-lastUpdate.current>70) {
+      lastUpdate.current=clock;
+      setTime(t);
+    }
+  }
+
+  function seek(t) {
+    if(!segment)return;
+    t=Math.min(segment.end,Math.max(segment.start,t));
+    const v=video.current;
+    if(v&&source&&v.readyState>=1) {
+      const at=mediaTime(segment,t,demo,offset);
+      if(at<-.02 || at>v.duration+.04) {
+        setNotice('That timestamp is outside this media file. Check the source offset.');
+        return;
+      }
+      v.currentTime=Math.max(0,Math.min(v.duration,at));
+    } else seekNext.current=t;
+    postTime(t,true);
+  }
+
+  async function loadDemo() {
+    const token=++mediaRequest.current;
+    try {
+      let raw=window.footballDemo?.timeline;
+      if(!raw) {
+        const res=await fetch('/demo/synthetic.json');
+        if(!res.ok) throw new Error('Demo files are unavailable.');
+        raw=await res.json();
+      }
+      const next=importTimeline(raw);
+      if(token!==mediaRequest.current)return;
+      polling.current++;
+      setBusy(false);setJob('');
+      setDemo(true);setFile(null);setMedia(null);setOffset(0);setCalibration(null);
+      setData(next);setSegment(next.segments[0].id);setSelection(null);setEditor(null);setDrawing(null);
+      setTab('review');seekNext.current=next.segments[0].start;postTime(next.segments[0].start,true);
+      setNotice('Synthetic demo · The recording, trajectories and match events are generated examples.');
+    } catch(e) {if(token===mediaRequest.current)setNotice(e.message);}
+  }
+
+  useEffect(()=>{
+    loadDemo();
+    if(window.location.protocol!=='file:')fetch('/api/health').then(r=>r.ok?r.json():null).then(info=>setDetector(info?.detector??null)).catch(()=>{});
+  },[]);
+
+  useEffect(()=>{
+    return ()=>{if(media)URL.revokeObjectURL(media);};
+  },[media]);
+
+  useEffect(()=>{
+    if(tab!=='review')return;
+    const observer=new ResizeObserver(()=>render(frameTime.current??segment?.start??0));
+    if(videoCanvas.current)observer.observe(videoCanvas.current);
+    if(radar.current)observer.observe(radar.current);
+    return ()=>observer.disconnect();
+  },[tab,data]);
+
+  useEffect(()=>{render(frameTime.current??segment?.start??0);},[data,segment,layers,drawing,tab,time]);
+
+  useEffect(()=>{
+    const v=video.current;
+    if(!v||!segment||!source)return;
+    v.playbackRate=rate;
+    const token=renderState.current.segment.id;
+    let handle=null, stopped=false;
+    const useVideo=typeof v.requestVideoFrameCallback==='function';
+    function tick(_,info) {
+      if(stopped)return;
+      const state=renderState.current;
+      if(state.segment.id===token && state.source===source && !v.seeking && v.readyState>=2) {
+        const t=sourceTime(state.segment,useVideo?info.mediaTime:v.currentTime,state.demo,state.offset);
+        if(t>=state.segment.end && !v.paused) v.pause();
+        if(useVideo || frameTime.current!==t)postTime(t);
+      }
+      handle=useVideo?v.requestVideoFrameCallback(tick):requestAnimationFrame(tick);
+    }
+    handle=useVideo?v.requestVideoFrameCallback(tick):requestAnimationFrame(tick);
+    return ()=>{stopped=true;if(useVideo)v.cancelVideoFrameCallback(handle);else cancelAnimationFrame(handle);};
+  },[source,segment?.id,tab,rate]);
+
+  function videoReady() {
+    const v=video.current;
+    if(newFile.current&&v.duration>0) {
+      const keep=newFile.current.attach;
+      newFile.current=null;
+      if(!keep) {
+        const timeline=emptyTimeline(file.name.replace(/\.[^.]*$/,''),[v.videoWidth,v.videoHeight],
+          Math.round(v.duration*1000));
+        setData(timeline);setSegment('match');postTime(0,true);
+        return;
+      }
+      if(data && Math.abs(v.videoWidth/v.videoHeight-data.source.size[0]/data.source.size[1])>.015) {
+        setNotice('Video framing differs from this timeline. Image overlays require the matching source framing.');
+      }
+    }
+    const target=seekNext.current??frameTime.current;
+    seekNext.current=null;
+    if(target!=null)seek(target);
+  }
+
+  function openMedia(f,attach=false) {
+    if(!f)return;
+    ++mediaRequest.current;++polling.current;
+    setBusy(false);setJob('');
+    setDemo(false);setFile(f);setMedia(URL.createObjectURL(f));
+    setOffset(attach?(data?.source.offset??0):0);setCalibration(null);
+    newFile.current={attach};
+    seekNext.current=attach?segment?.start??0:0;
+    setDrawing(null);setSelection(null);setEditor(null);setTab('review');
+    setNotice(attach?'Source attached to the current timeline.':'Recording opened. Draw annotations or run local analysis.');
+  }
+
+  async function openTimeline(f) {
+    if(!f)return;
+    if(f.size>150*1024*1024) {setNotice('Timeline exceeds the 150 MB local import limit.');return;}
+    try {
+      const loaded=importTimeline(JSON.parse(await f.text()));
+      ++mediaRequest.current;++polling.current;
+      setBusy(false);setJob('');setData(loaded);setDemo(false);
+      setOffset(loaded.source.offset??0);setCalibration(null);setEditor(null);setDrawing(null);
+      setSelection(null);setSegment(loaded.segments[0].id);setTab('review');
+      seekNext.current=loaded.segments[0].start;
+      postTime(seekNext.current,true);
+      setNotice(file?'Timeline loaded. Verify the source timestamp and framing.':'Timeline loaded. Attach its source video to play.');
+      if(file&&video.current?.readyState>=1) {
+        const start=mediaTime(loaded.segments[0],loaded.segments[0].start,false,loaded.source.offset??0);
+        if(start>=0&&start<=video.current.duration)video.current.currentTime=start;
+      }
+    } catch(e){setNotice(e.message);}
+  }
+
+  function pickSegment(s) {
+    video.current?.pause();
+    setSegment(s.id);setEditor(null);setDrawing(null);setSelection(null);
+    seekNext.current=s.start;postTime(s.start,true);
+    if(!demo&&video.current?.readyState>=1) {
+      const target=mediaTime(s,s.start,false,offset);
+      if(target>=0&&target<=video.current.duration)video.current.currentTime=target;
+      else setNotice('This sequence lies outside the attached media.');
+    }
+    if(demo&&video.current?.readyState>=1) {
+      video.current.currentTime=mediaTime(s,s.start,true,offset);
+    }
+  }
+
+  function updateCues(nextCues) {
+    const next={...data,segments:data.segments.map(s=>s===segment?{...s,cues:nextCues}:s)};
+    validate(next);setData(next);
+  }
+
+  function startNew() {
+    video.current?.pause();setSelection(null);
+    const t=Math.max(segment.start,Math.min(Math.round(frameTime.current??time),segment.end-1));
+    setEditor({kind:'lane',label:'',start:t/1000,end:Math.min(t+3000,segment.end)/1000});
+    setDrawing(null);
+  }
+
+  function selectCue(cue) {
+    video.current?.pause();setSelection(cue.id);setDrawing(null);
+    setEditor({kind:cue.kind,label:cue.label,start:cue.start/1000,end:cue.end/1000,
+      note:cue.note??'',geometry:cue.geometry,keyframes:cue.keyframes});
+    seek(cue.start);
+  }
+
+  function draw(view,keyframe=false,kind=editor?.kind) {
+    if(!kind)return;
+    video.current?.pause();
+    setDrawing({view,kind,points:[],keyframe,t:Math.round(frameTime.current??time)});
+  }
+
+  function tap(e,view) {
+    if(!drawing || drawing.view!==view)return;
+    const p=canvasPoint(e,data,view);
+    if(!p)return;
+    const limit=drawing.kind==='calibrate'?4:32;
+    if(drawing.points.length<limit)setDrawing({...drawing,points:[...drawing.points,p]});
+  }
+
+  function finishDrawing() {
+    const min=pointsNeeded[drawing.kind];
+    if(drawing.points.length<min) {setNotice('Mark at least '+min+' points.');return;}
+    if(drawing.kind==='calibrate') {
+      setCalibration(drawing.points);
+      setSetup(s=>({...s,calStart:drawing.t/1000,calEnd:Math.min(segment.end/1000,drawing.t/1000+15)}));
+      setTab('analysis');setDrawing(null);return;
+    }
+    const target=drawing.view==='video'?'image':'pitch';
+    if(drawing.keyframe) {
+      const list=editor.keyframes??[];
+      const current=list.find(k=>k.t===drawing.t);
+      const geometry={...current?.geometry,[target]:drawing.points};
+      setEditor({...editor,keyframes:[...list.filter(k=>k.t!==drawing.t),{t:drawing.t,geometry}].sort((a,b)=>a.t-b.t)});
+    } else setEditor({...editor,geometry:{...editor.geometry,[target]:drawing.points}});
+    setDrawing(null);
+  }
+
+  function saveCue() {
+    try {
+      const id=selection??('cue-'+(crypto.randomUUID?.()??Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)));
+      const cue={...editor,id,start:Math.round(Number(editor.start)*1000),end:Math.round(Number(editor.end)*1000)};
+      updateCues([...cues.filter(c=>c.id!==id),cue].sort((a,b)=>a.start-b.start||a.id.localeCompare(b.id)));
+      setSelection(id);setDrawing(null);setNotice('Saved to the current timeline. Export JSON to retain it.');
+      seek(cue.start);
+    } catch(e){setNotice(e.message);}
+  }
+
+  function removeCue() {
+    updateCues(cues.filter(c=>c.id!==selection));setEditor(null);setSelection(null);setDrawing(null);
+  }
+
+  async function analyze() {
+    const token=++polling.current;
+    setBusy(true);setJob('Uploading source…');
+    const config={title:data?.title,offset,pitch:[Number(setup.length),Number(setup.width)],
+      sampleHz:Number(setup.sampleHz),teams:[
+        {id:'a',name:setup.teamA,color:setup.colorA,classify:setup.classify},
+        {id:'b',name:setup.teamB,color:setup.colorB,classify:setup.classify}]};
+    if(calibration) config.calibration={mode:'fixed',image:calibration,start:Number(setup.calStart)*1000,end:Number(setup.calEnd)*1000};
+    try {
+      const request=new FormData();
+      request.append('file',file);request.append('options',JSON.stringify(config));
+      const response=await fetch('/api/jobs',{method:'POST',body:request});
+      const result=await response.json();
+      if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'Could not submit analysis.');
+      while(token===polling.current) {
+        const res=await fetch('/api/jobs/'+result.id);
+        if(!res.ok)throw new Error('Could not fetch analysis status.');
+        const status=await res.json();
+        if(token!==polling.current)return;
+        setJob(status.message+(status.state==='running'?' · '+Math.round(status.progress*100)+'%':''));
+        if(status.state==='error')throw new Error(status.message);
+        if(status.state==='done') {
+          const timeline=await fetch('/api/jobs/'+result.id+'/timeline');
+          if(!timeline.ok)throw new Error('Could not read the generated timeline.');
+          const generated=importTimeline(await timeline.json());
+          if(token!==polling.current)return;
+          setData(generated);setSegment(generated.segments[0].id);
+          setSelection(null);setEditor(null);setDrawing(null);setTab('review');
+          seekNext.current=generated.segments[0].start;setNotice(generated.coverage);break;
+        }
+        await new Promise(resolve=>setTimeout(resolve,700));
+      }
+    } catch(e){if(token===polling.current){setNotice(e.message);setJob('Analysis failed.');}}
+    finally{if(token===polling.current)setBusy(false);}
+  }
+
+  function updateShirt(id,value) {
+    const shirt=value===''?null:Number(value);
+    if(shirt!==null && (!Number.isInteger(shirt)||shirt<0||shirt>999))return;
+    setData({...data,actors:{...data.actors,[id]:{...data.actors[id],shirt}}});
+  }
+
+  function changeRate(value) {setRate(value);if(video.current)video.current.playbackRate=value;}
+  function play() {
+    const v=video.current;
+    if(!v||!source)return;
+    if(v.paused) {
+      if(v.ended || time>=segment.end)seek(segment.start);
+      v.play().catch(e=>setNotice(e.message));
+    } else v.pause();
+  }
+
+  function switchTab(next) {
+    video.current?.pause();setTab(next);
+    if(next==='review')seekNext.current=frameTime.current??time;
+  }
+
+  const [attach,setAttach]=useState(false);
+  const drawingHelp=drawing?.kind==='calibrate'?'Mark four pitch corners in order: top left, top right, bottom right, bottom left.':
+    drawing?'Click the '+(drawing.view==='video'?'video':'pitch')+' to place points.':'';
+  return <>
+    <header className="appbar">
+      <div className="brand"><div className="logo" aria-hidden="true">N</div><div><strong>Neurovision</strong><small>Football Studio</small></div></div>
+      <nav aria-label="Workspace">{[['review','Review'],['analysis','Analyze'],['report','Player report']].map(([key,title])=>
+        <button key={key} className={tab===key?'active':''} onClick={()=>switchTab(key)}>{title}</button>)}</nav>
+      <div className="files">
+        <button onClick={()=>{setAttach(false);mediaInput.current.click();}}>New video</button>
+        <button onClick={()=>{setAttach(true);mediaInput.current.click();}}>Attach source</button>
+        <button onClick={()=>overlayInput.current.click()}>Import JSON</button>
+        <button className="primary" disabled={!data} onClick={()=>exportJson({...data,source:{...data.source,offset}})}>Export JSON</button>
+        <input ref={mediaInput} type="file" accept="video/*,.mkv,.mov" aria-label="Video file" hidden
+          onChange={e=>{openMedia(e.target.files[0],attach);e.target.value='';}}/>
+        <input ref={overlayInput} type="file" accept=".json,application/json" aria-label="Annotation JSON" hidden
+          onChange={e=>{openTimeline(e.target.files[0]);e.target.value='';}}/>
+      </div>
+    </header>
+    <main>
+      <div className="mast"><div><h1>{data?.title??'Football Studio'}</h1>
+        <p>{demo?'Synthetic demo':file?.name??'Local review'}{data&&'  /  '+data.segments.length+' sequences'}</p></div>
+        <button onClick={loadDemo}>Load sample match</button>
+      </div>
+      <div className="notice" role="status">{notice}</div>
+      {tab==='review'&&data&&segment&&<>
+        {drawing&&<div className="drawingbar"><strong>{drawingHelp}</strong><span>{drawing.points.length} points</span>
+          <button onClick={()=>setDrawing({...drawing,points:drawing.points.slice(0,-1)})}>Undo point</button>
+          <button onClick={()=>setDrawing(null)}>Cancel</button>
+          <button className="primary" onClick={finishDrawing}>Use drawing</button></div>}
+        <div className="stages">
+          <section className="card stage"><div className="panel-title"><h2>Source video</h2>
+            <time>{format(time,true)}</time></div>
+            <div className="screen">
+              {source?<video ref={video} src={source} preload="metadata" playsInline muted={muted}
+                onLoadedMetadata={videoReady} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
+                onSeeked={()=>{if(video.current)postTime(sourceTime(segment,video.current.currentTime,demo,offset),true);}}
+                onError={()=>setNotice('The browser could not play this format. Attach a clean H.264 MP4 copy with matching timing.')}/>
+              :<span>Attach the source video for this timeline.</span>}
+              <canvas ref={videoCanvas} className={drawing?.view==='video'?'drawing':''}
+                onClick={e=>tap(e,'video')} aria-label="Annotations on source video"/>
+            </div>
+            <div className="panel-foot"><label><input type="checkbox" checked={layers.video}
+              onChange={e=>setLayers({...layers,video:e.target.checked})}/> Draw on video</label>
+              {!demo&&<label>Source offset (s)<input type="number" step=".001" value={offset/1000}
+                onChange={e=>{const n=Number(e.target.value)*1000;setOffset(n);if(video.current)postTime(n+video.current.currentTime*1000,true);}}/></label>}</div>
+          </section>
+          <section className="card stage"><div className="panel-title"><h2>Top-down radar</h2>
+            <span className="muted">{phase?.label??'Pitch view'}</span></div>
+            <div className="screen radar"><canvas ref={radar} className={drawing?.view==='radar'?'drawing':''}
+              onClick={e=>tap(e,'radar')} aria-label="Top-down tactical radar"/></div>
+            <div className="panel-foot">{data.teams.map(team=><span key={team.id} className="team">
+              <i style={{background:team.color}}/>{team.name}</span>)}</div>
+          </section>
+        </div>
+        <section className="card timeline">
+          <div className="transport">
+            <button type="button" className="primary" onClick={play} disabled={!source}>{playing?'Pause':'Play'}</button>
+            <button onClick={()=>seek(time-100)} aria-label="Back one tenth second">−0.1 s</button>
+            <button onClick={()=>seek(time+100)} aria-label="Forward one tenth second">+0.1 s</button>
+            <div className="seek"><div className="marks">{cues.filter(c=>c.kind==='phase').map(c=>
+              <span key={c.id} title={c.label} style={{left:(c.start-segment.start)/(segment.end-segment.start)*100+'%',
+                width:(c.end-c.start)/(segment.end-segment.start)*100+'%'}}/>)}</div>
+              <input aria-label="Source timeline" type="range" min={segment.start} max={segment.end}
+                value={Math.max(segment.start,Math.min(segment.end,Math.round(time)))} onChange={e=>seek(Number(e.target.value))}/></div>
+            <select aria-label="Playback speed" value={rate} onChange={e=>changeRate(Number(e.target.value))}>
+              {[.25,.5,1,1.5,2].map(n=><option key={n}>{n}</option>)}</select>
+            <button onClick={()=>setMuted(!muted)}>{muted?'Unmute':'Mute'}</button>
+          </div>
+          <div className="layers">{Object.entries({players:'Players',speeds:'Speeds',tactics:'Tactics',ball:'Ball',footprint:'Camera area'}).map(([k,name])=>
+            <label key={k}><input type="checkbox" checked={layers[k]} onChange={e=>setLayers({...layers,[k]:e.target.checked})}/>{name}</label>)}</div>
+        </section>
+        <div className="workspace">
+          <section className="card list"><div className="panel-title"><h2>Sequences</h2></div>
+            {data.segments.map(s=><button key={s.id} aria-current={s===segment} onClick={()=>pickSegment(s)}>
+              <time>{format(s.start)}</time><span>{s.title}</span></button>)}</section>
+          <section className="card list"><div className="panel-title"><h2>Annotations</h2><button onClick={startNew}>Add annotation</button></div>
+            <div className="cue-list">{!cues.length&&<p className="muted">No annotations yet.</p>}
+            {cues.map(c=><button key={c.id} aria-current={c.id===selection} onClick={()=>selectCue(c)}>
+              <time>{format(c.start,true)}</time><span>{c.label||KINDS[c.kind][0]}</span></button>)}</div></section>
+          <section className="card"><div className="panel-title"><h2>Annotation editor</h2></div>
+            {!editor?<p className="pad muted">Select an annotation or add a new one.</p>:<div className="form">
+              <label className="field">Type<select aria-label="Annotation type" value={editor.kind} onChange={e=>setEditor({...editor,kind:e.target.value})}>
+                {Object.entries(KINDS).map(([k,[name]])=><option key={k} value={k}>{name}</option>)}</select></label>
+              <label className="field">Label<input value={editor.label} maxLength="120" onChange={e=>setEditor({...editor,label:e.target.value})}/></label>
+              <div className="two">{[['start','Start (source s)'],['end','End (source s)']].map(([key,label])=>
+                <label key={key} className="field">{label}<input type="number" value={editor[key]} step=".001"
+                  onChange={e=>setEditor({...editor,[key]:e.target.value})}/></label>)}</div>
+              <label className="field">Coaching note<textarea value={editor.note??''} onChange={e=>setEditor({...editor,note:e.target.value})}/></label>
+              {editor.kind!=='phase'&&<><div className="actions"><button onClick={()=>draw('video')}>Draw on video</button>
+                <button onClick={()=>draw('radar')}>Draw on pitch</button></div>
+                <div className="actions"><button onClick={()=>draw('video',true)}>Video keyframe</button>
+                  <button onClick={()=>draw('radar',true)}>Pitch keyframe</button></div></>}
+              {!!editor.keyframes?.length&&<p className="muted">{editor.keyframes.length} keyframes</p>}
+              <div className="actions"><button className="primary" onClick={saveCue}>Save annotation</button>
+                {selected&&<button onClick={removeCue}>Remove</button>}</div>
+            </div>}
+          </section>
+        </div>
+      </>}
+      {tab==='analysis'&&<section className="card analysis">
+        <div className="panel-title"><div><h2>Analyze a recording</h2><p>{detector?'Local detector: '+detector:'Local analysis server unavailable'}</p></div></div>
+        <div className="form">
+          <div className="two">{[['teamA','Team A'],['teamB','Team B']].map(([key,label])=><label className="field" key={key}>{label}
+            <input maxLength="80" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
+          <div className="two">{[['colorA','Team A kit'],['colorB','Team B kit']].map(([key,label])=><label className="field" key={key}>{label}
+            <input type="color" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
+          <label><input type="checkbox" checked={setup.classify} onChange={e=>setSetup({...setup,classify:e.target.checked})}/> Use kit colors for team candidates</label>
+          <div className="two">{[['length','Pitch length (m)'],['width','Pitch width (m)']].map(([key,label])=><label className="field" key={key}>{label}
+            <input type="number" min="1" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
+          <label className="field">Analysis samples per second<input type="number" min="2" max="12" value={setup.sampleHz}
+            onChange={e=>setSetup({...setup,sampleHz:e.target.value})}/></label>
+          <div className="actions"><button disabled={!file||!segment} onClick={()=>{setTab('review');draw('video',false,'calibrate');}}>
+            {calibration?'Replace fixed-camera corners':'Mark fixed-camera corners'}</button>
+            {calibration&&<button onClick={()=>setCalibration(null)}>Clear corners</button>}</div>
+          {calibration&&<div className="two">{[['calStart','Calibration start (source s)'],['calEnd','Calibration end (source s)']].map(([key,label])=>
+            <label key={key} className="field">{label}<input type="number" step=".001" value={setup[key]}
+              onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>}
+          <p className="muted">{file?.name??'Open a local video to analyze.'} Full-pitch calibration requires four visible corners and a fixed camera.
+            An analysis creates a new timeline, so export current edits before running it.</p>
+          <button className="primary" disabled={!file||!detector||busy} onClick={analyze}>{busy?'Analyzing…':'Generate timeline'}</button>
+          <p role="status">{job}</p>
+        </div>
+      </section>}
+      {tab==='report'&&data&&<Report data={data} onIdentity={updateShirt}/>}
+    </main>
+  </>;
+}
+
+createRoot(document.getElementById('root')).render(<Studio/>);
