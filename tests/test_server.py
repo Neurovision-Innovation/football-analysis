@@ -2,6 +2,7 @@
 import hashlib
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -155,8 +156,14 @@ class ServerTests(unittest.TestCase):
                 wait_for(client, completed.json()["id"], {"done"})
 
     def test_terminal_delete_and_unknown_routes(self):
+        gate = threading.Event()
+
+        def gated(source, options, report, should_cancel=None):
+            gate.wait(timeout=5)
+            return fake_analyzer(source, options, report, should_cancel)
+
         with tempfile.TemporaryDirectory() as directory:
-            with TestClient(self.app(directory)) as client:
+            with TestClient(self.app(directory, analyzer=gated)) as client:
                 unknown = "f" * 32
                 self.assertEqual(client.get(f"/api/jobs/{unknown}").status_code, 404)
                 self.assertEqual(client.get("/api/jobs/../secret").status_code, 404)
@@ -165,7 +172,11 @@ class ServerTests(unittest.TestCase):
                                        files={"file": ("match.mp4", b"1234", "video/mp4")},
                                        data={"options": "{}"})
                 identifier = response.json()["id"]
-                self.assertEqual(client.delete(f"/api/jobs/{identifier}").status_code, 409)
+                wait_for(client, identifier, {"running"})
+                try:
+                    self.assertEqual(client.delete(f"/api/jobs/{identifier}").status_code, 409)
+                finally:
+                    gate.set()
                 wait_for(client, identifier, {"done"})
                 self.assertEqual(client.delete(f"/api/jobs/{identifier}").status_code, 200)
                 self.assertEqual(client.get(f"/api/jobs/{identifier}").status_code, 404)
