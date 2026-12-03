@@ -49,7 +49,11 @@ def run_checks(root: Path | str, checks: Sequence[Check] | None = None,
                runner: Callable[..., Any] = subprocess.run) -> dict:
     """Execute checks in order and fail closed on the first recorded failure."""
     root = Path(root).resolve()
-    checks = list(checks) if checks is not None else default_checks(root)
+    if checks is None:
+        (root / "reports").mkdir(parents=True, exist_ok=True)
+        checks = default_checks(root)
+    else:
+        checks = list(checks)
     entries = []
     for check in checks:
         started = time.monotonic()

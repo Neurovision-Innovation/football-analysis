@@ -262,6 +262,7 @@ def main():
     args = parser.parse_args()
     options = json.loads(args.options.read_text(encoding="utf-8")) if args.options else {}
     output = analyze(args.video, options, lambda progress, message: print(message, flush=True))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
 
