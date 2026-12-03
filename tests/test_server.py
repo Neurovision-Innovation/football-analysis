@@ -1,0 +1,207 @@
+"""HTTP contracts over a temporary workspace and a fake analyzer."""
+import hashlib
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.config import Settings
+from backend.server import create_app
+
+
+def wait_for(client, identifier, states, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        response = client.get(f"/api/jobs/{identifier}")
+        if response.status_code == 200 and response.json()["state"] in states:
+            return response.json()
+        time.sleep(0.01)
+    raise AssertionError(f"job {identifier} did not reach {states}")
+
+
+def fake_analyzer(source, options, report, should_cancel=None):
+    report(0.5, "half")
+    return {
+        "schema": "neurovision.football-timeline",
+        "version": 2,
+        "title": options.get("title", "Test"),
+        "source": {"size": [1280, 720], "sha256": "a" * 64},
+        "pitch": [105, 68],
+        "teams": [],
+        "actors": {},
+        "segments": [{"id": "match", "title": "Full source", "start": 0, "end": 1000,
+                      "frames": [], "cues": []}],
+    }
+
+
+class ServerTests(unittest.TestCase):
+    def app(self, directory, analyzer=fake_analyzer, **env):
+        settings = Settings.from_env(root=Path(directory), env={
+            "FOOTBALL_API_BYTES": "65536",
+            "FOOTBALL_CHUNK_BYTES": "65536",
+            **env,
+        })
+        return create_app(settings, analyzer=analyzer)
+
+    def test_health_reports_the_local_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                body = client.get("/api/health").json()
+                self.assertTrue(body["ok"])
+                self.assertIn("storage", body)
+                self.assertEqual(body["limits"]["max_pending"], 3)
+
+    def test_resumable_upload_completes_and_runs_the_analyzer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            with TestClient(app) as client:
+                begun = client.post("/api/uploads", json={"filename": "match.mp4", "size": 10})
+                self.assertEqual(begun.status_code, 202)
+                identifier = begun.json()["id"]
+                response = client.put(f"/api/uploads/{identifier}", content=b"hello",
+                                      headers={"Content-Range": "bytes 0-4/10"})
+                self.assertEqual(response.status_code, 200)
+                response = client.put(f"/api/uploads/{identifier}", content=b"world",
+                                      headers={"Content-Range": "bytes 5-9/10"})
+                self.assertEqual(response.status_code, 200)
+                completed = client.post(f"/api/uploads/{identifier}/complete",
+                                        json={"options": {"title": "Uploaded"}})
+                self.assertEqual(completed.status_code, 202)
+                job = wait_for(client, completed.json()["id"], {"done"})
+                self.assertEqual(job["state"], "done")
+                timeline = client.get(f"/api/jobs/{job['id']}/timeline")
+                self.assertEqual(timeline.status_code, 200)
+                self.assertEqual(timeline.json()["schema"], "neurovision.football-timeline")
+                source = Path(app.state.settings.data_dir) / "jobs" / job["id"] / "source.mp4"
+                self.assertEqual(source.read_bytes(), b"helloworld")
+                record = json.loads((source.parent / "job.json").read_text(encoding="utf-8"))
+                self.assertRegex(record["source"]["fingerprint"]["digest"], r"^[a-f0-9]{64}$")
+                self.assertEqual(record["source"]["sha256"],
+                                 hashlib.sha256(b"helloworld").hexdigest())
+
+    def test_wrong_upload_range_is_a_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                identifier = client.post("/api/uploads", json={
+                    "filename": "match.mp4", "size": 8}).json()["id"]
+                client.put(f"/api/uploads/{identifier}", content=b"abcd",
+                           headers={"Content-Range": "bytes 0-3/8"})
+                response = client.put(f"/api/uploads/{identifier}", content=b"abcd",
+                                      headers={"Content-Range": "bytes 0-3/8"})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()["detail"]["expected"], 4)
+
+    def test_multipart_job_can_be_cancelled_and_retried(self):
+        def blocking(source, options, report, should_cancel=None):
+            report(0.1, "started")
+            while not should_cancel():
+                time.sleep(0.01)
+            from backend.errors import AnalysisCancelled
+            raise AnalysisCancelled()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory, analyzer=blocking)) as client:
+                response = client.post("/api/jobs",
+                                       files={"file": ("match.mp4", b"1234", "video/mp4")},
+                                       data={"options": json.dumps({"title": "Blocking"})})
+                self.assertEqual(response.status_code, 202)
+                identifier = response.json()["id"]
+                wait_for(client, identifier, {"running"})
+                self.assertEqual(client.get(f"/api/jobs/{identifier}/timeline").status_code, 409)
+                cancelled = client.post(f"/api/jobs/{identifier}/cancel")
+                self.assertEqual(cancelled.status_code, 202)
+                self.assertEqual(cancelled.json()["state"], "cancelled")
+                retried = client.post(f"/api/jobs/{identifier}/retry")
+                self.assertEqual(retried.status_code, 202)
+                self.assertEqual(retried.json()["attempts"], 2)
+                wait_for(client, identifier, {"running", "queued"})
+                client.post(f"/api/jobs/{identifier}/cancel")
+
+    def test_retry_with_a_missing_source_records_an_error_instead_of_queueing_forever(self):
+        def failing(source, options, report, should_cancel=None):
+            raise RuntimeError("decoder failed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory, analyzer=failing)
+            with TestClient(app) as client:
+                response = client.post("/api/jobs",
+                                       files={"file": ("match.mp4", b"1234", "video/mp4")},
+                                       data={"options": "{}"})
+                identifier = response.json()["id"]
+                wait_for(client, identifier, {"error"})
+                Path(app.state.service.get(identifier).source["path"]).unlink()
+                retried = client.post(f"/api/jobs/{identifier}/retry")
+                self.assertEqual(retried.status_code, 409)
+                status = client.get(f"/api/jobs/{identifier}").json()
+                self.assertEqual(status["state"], "error")
+                self.assertIn("missing", status["error"])
+
+    def test_completing_an_upload_does_not_double_count_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory, FOOTBALL_STORAGE_BYTES="2048")
+            with TestClient(app) as client:
+                payload = b"x" * 1024
+                begun = client.post("/api/uploads", json={"filename": "match.mp4", "size": len(payload)})
+                self.assertEqual(begun.status_code, 202)
+                identifier = begun.json()["id"]
+                response = client.put(f"/api/uploads/{identifier}", content=payload,
+                                      headers={"Content-Range": f"bytes 0-{len(payload) - 1}/{len(payload)}"})
+                self.assertEqual(response.status_code, 200)
+                completed = client.post(f"/api/uploads/{identifier}/complete", json={"options": {}})
+                self.assertEqual(completed.status_code, 202)
+                wait_for(client, completed.json()["id"], {"done"})
+
+    def test_terminal_delete_and_unknown_routes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                unknown = "f" * 32
+                self.assertEqual(client.get(f"/api/jobs/{unknown}").status_code, 404)
+                self.assertEqual(client.get("/api/jobs/../secret").status_code, 404)
+                self.assertEqual(client.delete(f"/api/jobs/{unknown}").status_code, 404)
+                response = client.post("/api/jobs",
+                                       files={"file": ("match.mp4", b"1234", "video/mp4")},
+                                       data={"options": "{}"})
+                identifier = response.json()["id"]
+                self.assertEqual(client.delete(f"/api/jobs/{identifier}").status_code, 409)
+                wait_for(client, identifier, {"done"})
+                self.assertEqual(client.delete(f"/api/jobs/{identifier}").status_code, 200)
+                self.assertEqual(client.get(f"/api/jobs/{identifier}").status_code, 404)
+
+    def test_request_body_limit_and_storage_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory, FOOTBALL_API_BYTES="256")) as client:
+                response = client.post("/api/llm/models",
+                                       content=b"x" * 512,
+                                       headers={"Content-Type": "application/json"})
+                self.assertEqual(response.status_code, 413)
+            with TestClient(self.app(directory, FOOTBALL_STORAGE_BYTES="1")) as client:
+                response = client.post("/api/uploads", json={"filename": "match.mp4", "size": 10})
+                self.assertEqual(response.status_code, 507)
+
+    def test_egress_denial_and_secret_redaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            with TestClient(app) as client:
+                response = client.post("/api/llm/report", json={
+                    "provider": {"base_url": "http://169.254.169.254/v1", "api_key": "super-secret"},
+                    "model": "test", "prompt": "Report",
+                })
+                self.assertEqual(response.status_code, 502)
+            audit = (Path(app.state.settings.data_dir) / "audit.jsonl").read_text(encoding="utf-8")
+            self.assertIn("llm.report", audit)
+            self.assertNotIn("super-secret", audit)
+            self.assertIn("[redacted]", audit)
+
+    def test_cleanup_endpoint_only_reports_terminal_retention(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory, FOOTBALL_RETENTION_HOURS="1")) as client:
+                response = client.post("/api/maintenance/cleanup")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["removed"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

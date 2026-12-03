@@ -10,6 +10,9 @@ import av
 import cv2
 import numpy as np
 
+from .errors import AnalysisCancelled
+from .sources import sampled_fingerprint
+
 
 def probe_hash(path):
     with open(path, "rb") as source:
@@ -118,7 +121,13 @@ def color_team(frame, box, teams):
     return teams[order[0]]["id"]
 
 
-def analyze(path, options, report=lambda *_: None):
+def analyze(path, options, report=lambda *_: None, should_cancel=None):
+    def check_cancelled():
+        if should_cancel is not None and should_cancel():
+            raise AnalysisCancelled()
+        return False
+
+    check_cancelled()
     model_path = os.environ.get("FOOTBALL_YOLO_MODEL")
     detector = Detector(model_path)
     sample = min(12, max(2, float(options.get("sampleHz", 6))))
@@ -151,6 +160,7 @@ def analyze(path, options, report=lambda *_: None):
         scale = min(1, 1280 / width, 960 / height)
         prev = None
         for frame in container.decode(stream):
+            check_cancelled()
             if frame.pts is None or frame.time_base is None:
                 continue
             stamp = frame.pts * frame.time_base
@@ -219,6 +229,7 @@ def analyze(path, options, report=lambda *_: None):
                                "image":np.linalg.inv(active[0]).flatten().tolist(),
                            }})
             if len(frames) % 8 == 1:
+                check_cancelled()
                 report(round(min(.98,(t-offset)/duration),3) if duration else 0,
                        f"Analyzing {round((t-offset)/1000,1)} s")
     if not frames:
@@ -236,7 +247,8 @@ def analyze(path, options, report=lambda *_: None):
     else:
         coverage += " Fixed calibration is limited to the selected interval and retained shot."
     return {"schema":"neurovision.football-timeline","version":2,"title":title,"coverage":coverage,
-            "source":{"size":[width,height],"offset":offset,"sha256":probe_hash(path)},
+            "source":{"size":[width,height],"offset":offset,"sha256":probe_hash(path),
+                      "fingerprint":sampled_fingerprint(path)},
             "pitch":pitch,"teams":teams,"actors":actors,
             "segments":[{"id":"match","title":"Full source","start":offset,"end":end,
                          "cues":[],"frames":frames}]}

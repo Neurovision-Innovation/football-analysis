@@ -10,6 +10,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from pydantic import BaseModel, Field, SecretStr
 
+from .config import Settings
+from .security import EgressError, EgressPolicy
+
 API_LIMIT = 4 * 1024 * 1024
 
 
@@ -56,6 +59,10 @@ def endpoint(base):
 
 def provider_json(provider, resource, payload=None):
     url = endpoint(provider.base_url) + resource
+    try:
+        EgressPolicy(Settings.from_env().provider_hosts).check(url)
+    except EgressError as exc:
+        raise ProviderError(str(exc)) from exc
     key = provider.api_key.get_secret_value().strip()
     if any(c in key for c in "\r\n"):
         raise ProviderError("The API key contains a line break.")
