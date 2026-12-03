@@ -11,7 +11,7 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_are_loopback_friendly_and_positive(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings.from_env(root=Path(directory), env={})
-            self.assertEqual(settings.data_dir, Path(directory) / "data")
+            self.assertEqual(settings.data_dir, Path(directory).resolve() / "data")
             self.assertGreater(settings.upload_limit, 0)
             self.assertGreater(settings.api_limit, 0)
             self.assertGreater(settings.storage_bytes, 0)
@@ -33,7 +33,7 @@ class SettingsTests(unittest.TestCase):
                 "FOOTBALL_RETENTION_HOURS": "24",
                 "FOOTBALL_PROVIDER_HOSTS": "llama.lan, 10.0.0.8",
             })
-            self.assertEqual(settings.data_dir, root / "workspace")
+            self.assertEqual(settings.data_dir, (root / "workspace").resolve())
             self.assertEqual(settings.upload_limit, 1048576)
             self.assertEqual(settings.api_limit, 65536)
             self.assertEqual(settings.storage_bytes, 2097152)
