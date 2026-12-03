@@ -1,10 +1,14 @@
 """Check report semantics: fail closed, record evidence, truncate output."""
+import io
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from tools.run_checks import Check, run_checks
+from tools.run_checks import Check, announce_failures, run_checks
 
 
 class CheckReportTests(unittest.TestCase):
@@ -37,6 +41,21 @@ class CheckReportTests(unittest.TestCase):
             entry = report["checks"][0]
             self.assertLessEqual(len(entry["output_tail"]), 200)
             self.assertTrue(entry["truncated"])
+
+    def test_failures_become_escaped_github_annotations(self):
+        report = {
+            "checks": [
+                {"name": "passing", "ok": True, "detail": "", "output_tail": ""},
+                {"name": "failing", "ok": False, "detail": "bad % line",
+                 "output_tail": "line one\nline two"},
+            ]
+        }
+        stream = io.StringIO()
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), redirect_stdout(stream):
+            announce_failures(report)
+        output = stream.getvalue()
+        self.assertIn("::error title=failing::bad %25 line%0Aline one%0Aline two", output)
+        self.assertNotIn("title=passing", output)
 
     def test_validator_failure_turns_a_passing_command_into_a_failure(self):
         with tempfile.TemporaryDirectory() as directory:

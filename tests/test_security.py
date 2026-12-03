@@ -1,9 +1,11 @@
 """Egress, audit and body limits are enforced before expensive work starts."""
 import asyncio
+import ipaddress
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -15,8 +17,10 @@ class EgressPolicyTests(unittest.TestCase):
     def test_loopback_and_public_https_are_allowed(self):
         policy = EgressPolicy()
         self.assertEqual(policy.check("http://127.0.0.1:8081/v1"), "127.0.0.1")
-        self.assertEqual(policy.check("https://integrate.api.nvidia.com/v1"),
-                         "integrate.api.nvidia.com")
+        with patch("backend.security._addresses",
+                   return_value=[ipaddress.ip_address("93.184.216.34")]):
+            self.assertEqual(policy.check("https://integrate.api.nvidia.com/v1"),
+                             "integrate.api.nvidia.com")
 
     def test_private_and_link_local_http_need_an_explicit_host(self):
         policy = EgressPolicy()

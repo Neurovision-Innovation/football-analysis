@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -136,6 +137,23 @@ def default_checks(root: Path, python: str | None = None) -> list[Check]:
     ]
 
 
+def _annotation(value: str) -> str:
+    return (value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))[:6000]
+
+
+def announce_failures(report: dict) -> None:
+    """Expose failed checks as GitHub annotations when running in Actions."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    for entry in report["checks"]:
+        if entry["ok"]:
+            continue
+        detail = entry["detail"] or "Check failed."
+        output = (entry.get("output_tail") or "").strip()
+        message = detail if not output else f"{detail}\n{output}"
+        print(f"::error title={_annotation(entry['name'])}::{_annotation(message)}")
+
+
 def write_report(path: Path | str, report: dict) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     report = run_checks(Path(args.root), timeout=args.timeout, output_limit=args.output_limit)
     output = write_report(args.output, report)
+    announce_failures(report)
     for entry in report["checks"]:
         state = "ok" if entry["ok"] else "FAILED"
         print(f"{state:6} {entry['name']:18} {entry['duration_ms']:>7} ms")
