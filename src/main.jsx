@@ -3,7 +3,9 @@ import {createRoot} from 'react-dom/client';
 import {activeCues,emptyTimeline,importTimeline,KINDS,mediaTime,sourceTime,validate} from './timeline';
 import {canvasPoint,paint,paintHeat} from './draw';
 import Coach from './Coach';
+import {sampleFingerprint,sourceMatch} from './identity';
 import {downloadSource,parseSource,provenance} from './sources';
+import {uploadFile} from './uploads';
 import './style.css';
 
 const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true};
@@ -97,14 +99,17 @@ function Studio() {
   const [layers,setLayers]=useState(baseLayers), [playing,setPlaying]=useState(false);
   const [rate,setRate]=useState(1), [muted,setMuted]=useState(false), [time,setTime]=useState(0);
   const [notice,setNotice]=useState(''), [job,setJob]=useState(''), [busy,setBusy]=useState(false);
+  const [jobId,setJobId]=useState(''), [retryable,setRetryable]=useState(false);
   const [tab,setTab]=useState('source'), [setup,setSetup]=useState(initialSetup);
   const [link,setLink]=useState(''), [inputSource,setInputSource]=useState(null), [mediaUrl,setMediaUrl]=useState(null), [description,setDescription]=useState('');
   const [calibration,setCalibration]=useState(null), [drawing,setDrawing]=useState(null);
   const [selection,setSelection]=useState(null), [editor,setEditor]=useState(null);
   const [detector,setDetector]=useState(null);
   const [frames,setFrames]=useState([]);
+  const [identity,setIdentity]=useState(null), [identityOverride,setIdentityOverride]=useState(false);
   const video=useRef(), videoCanvas=useRef(), radar=useRef(), overlayInput=useRef(), mediaInput=useRef();
   const seekNext=useRef(null), frameTime=useRef(null), mediaRequest=useRef(0), polling=useRef(0), lastUpdate=useRef(0);
+  const activeJob=useRef(''), uploadAbort=useRef(null);
   const newFile=useRef(null);
   const segment=data?.segments.find(s=>s.id===segmentId)??data?.segments[0];
   const cues=segment?.cues??[];
@@ -113,14 +118,27 @@ function Studio() {
   const source=media??directSource?.url;
   const canAnalyze=Boolean(file||directSource);
   const selected=cues.find(c=>c.id===selection);
+  const identityBlocked=identity?.state==='mismatch'&&!identityOverride;
   const renderState=useRef();
-  renderState.current={data,segment,layers,drawing,source,offset};
+  renderState.current={data,segment,layers,drawing,source,offset,identityBlocked};
 
   function render(t) {
     const s=renderState.current;
     if(!s?.data||!s.segment)return;
+    const layers=s.identityBlocked?{...s.layers,players:false,tactics:false,ball:false,footprint:false}:s.layers;
     for(const [ref,view] of [[videoCanvas,'video'],[radar,'radar']]){
-      if(ref.current)paint(ref.current,s.data,s.segment,t,view,s.layers,s.drawing);
+      if(ref.current)paint(ref.current,s.data,s.segment,t,view,layers,s.drawing);
+    }
+  }
+
+  async function checkIdentity(f,timeline,token) {
+    if(!f||!timeline)return;
+    try {
+      const fingerprint=await sampleFingerprint(f);
+      if(token!==mediaRequest.current)return;
+      setIdentity(sourceMatch(timeline.source,fingerprint));
+    } catch(error) {
+      if(token===mediaRequest.current)setIdentity({state:'unknown',detail:error.message});
     }
   }
 
@@ -210,11 +228,12 @@ function Studio() {
 
   function openMedia(f,attach=false) {
     if(!f)return;
-    ++mediaRequest.current;++polling.current;setFrames([]);
-    setBusy(false);setJob('');
+    const token=++mediaRequest.current;++polling.current;setFrames([]);
+    setBusy(false);setJob('');setIdentity(null);setIdentityOverride(false);
     setFile(f);setMedia(URL.createObjectURL(f));setMediaUrl(null);
     setOffset(attach?(data?.source.offset??0):0);setCalibration(null);
     if(!attach || !data)setData(emptyTimeline(f.name,[16,9],1));
+    else checkIdentity(f,data,token);
     newFile.current={attach:attach&&Boolean(data),name:f.name};
     seekNext.current=attach?segment?.start??0:0;
     setDrawing(null);setSelection(null);setEditor(null);setTab('review');
@@ -226,8 +245,9 @@ function Studio() {
     if(f.size>150*1024*1024) {setNotice('Timeline exceeds the 150 MB local import limit.');return;}
     try {
       const loaded=importTimeline(JSON.parse(await f.text()));
-      ++mediaRequest.current;++polling.current;setFrames([]);
-      setBusy(false);setJob('');setData(loaded);
+      const token=++mediaRequest.current;++polling.current;setFrames([]);
+      setBusy(false);setJob('');setData(loaded);setIdentity(null);setIdentityOverride(false);
+      if(file)checkIdentity(file,loaded,token);
       setDescription(loaded.source.provenance?.description??description);
       setOffset(loaded.source.offset??0);setCalibration(null);setEditor(null);setDrawing(null);
       setSelection(null);setSegment(loaded.segments[0].id);setTab('review');
@@ -318,42 +338,89 @@ function Studio() {
     updateCues(cues.filter(c=>c.id!==selection));setEditor(null);setSelection(null);setDrawing(null);
   }
 
+  async function applyAnalysis(generated) {
+    generated.source.provenance=provenance(inputSource,description);
+    setData(generated);setSegment(generated.segments[0].id);
+    setSelection(null);setEditor(null);setDrawing(null);setTab('review');
+    seekNext.current=generated.segments[0].start;setNotice(generated.coverage);
+  }
+
+  async function pollAnalysis(identifier) {
+    const token=polling.current;
+    while(token===polling.current) {
+      const res=await fetch('/api/jobs/'+identifier);
+      if(!res.ok)throw new Error('Could not fetch analysis status.');
+      const status=await res.json();
+      if(token!==polling.current)return;
+      setJob(status.message+(status.state==='running'?' · '+Math.round(status.progress*100)+'%':''));
+      if(status.state==='cancelled')throw new Error('Analysis cancelled.');
+      if(status.state==='interrupted')throw new Error(status.message);
+      if(status.state==='error')throw new Error(status.error??status.message);
+      if(status.state==='done') {
+        const timeline=await fetch('/api/jobs/'+identifier+'/timeline');
+        if(!timeline.ok)throw new Error('Could not read the generated timeline.');
+        const generated=importTimeline(await timeline.json());
+        if(token!==polling.current)return;
+        await applyAnalysis(generated);
+        return;
+      }
+      await new Promise(resolve=>setTimeout(resolve,700));
+    }
+  }
+
   async function analyze() {
     const token=++polling.current;
-    setBusy(true);setJob(file?'Uploading source…':'Downloading source…');
+    setBusy(true);setRetryable(false);setJobId('');activeJob.current='';
+    setJob(file?'Uploading source…':'Downloading source…');
     const config={title:data?.title,offset,pitch:[Number(setup.length),Number(setup.width)],
       sampleHz:Number(setup.sampleHz),teams:[
         {id:'a',name:setup.teamA,color:setup.colorA,classify:setup.classify},
         {id:'b',name:setup.teamB,color:setup.colorB,classify:setup.classify}]};
     if(calibration) config.calibration={mode:'fixed',image:calibration,start:Number(setup.calStart)*1000,end:Number(setup.calEnd)*1000};
+    const controller=new AbortController();uploadAbort.current=controller;
     try {
-      const request=new FormData();
       const recording=file??await downloadSource(directSource);
       if(token!==polling.current)return;
-      request.append('file',recording);request.append('options',JSON.stringify(config));
-      const response=await fetch('/api/jobs',{method:'POST',body:request});
-      const result=await response.json();
-      if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'Could not submit analysis.');
-      while(token===polling.current) {
-        const res=await fetch('/api/jobs/'+result.id);
-        if(!res.ok)throw new Error('Could not fetch analysis status.');
-        const status=await res.json();
-        if(token!==polling.current)return;
-        setJob(status.message+(status.state==='running'?' · '+Math.round(status.progress*100)+'%':''));
-        if(status.state==='error')throw new Error(status.message);
-        if(status.state==='done') {
-          const timeline=await fetch('/api/jobs/'+result.id+'/timeline');
-          if(!timeline.ok)throw new Error('Could not read the generated timeline.');
-          const generated=importTimeline(await timeline.json());
-          if(token!==polling.current)return;
-          generated.source.provenance=provenance(inputSource,description);
-          setData(generated);setSegment(generated.segments[0].id);
-          setSelection(null);setEditor(null);setDrawing(null);setTab('review');
-          seekNext.current=generated.segments[0].start;setNotice(generated.coverage);break;
-        }
-        await new Promise(resolve=>setTimeout(resolve,700));
+      const submitted=await uploadFile(recording,{options:config,signal:controller.signal,onProgress:progress=>{
+        if(token===polling.current)setJob('Uploading source… '+Math.round(progress*100)+'%');
+      }});
+      if(token!==polling.current){
+        try { await fetch('/api/jobs/'+submitted.id+'/cancel',{method:'POST'}); } catch {}
+        return;
       }
-    } catch(e){if(token===polling.current){setNotice(e.message);setJob('Analysis failed.');}}
+      activeJob.current=submitted.id;setJobId(submitted.id);
+      await pollAnalysis(submitted.id);
+    } catch(e){
+      if(token===polling.current){
+        setNotice(e.message);setJob('Analysis failed.');
+        if(activeJob.current)setRetryable(true);
+      }
+    } finally{uploadAbort.current=null;if(token===polling.current)setBusy(false);}
+  }
+
+  async function cancelAnalysis() {
+    const identifier=activeJob.current;
+    uploadAbort.current?.abort();
+    ++polling.current;setBusy(false);setJob('Cancelling…');
+    if(identifier) {
+      try { await fetch('/api/jobs/'+identifier+'/cancel',{method:'POST'}); }
+      catch { /* the poll already stopped; the server remains the owner */ }
+    }
+    setJob('Analysis cancelled.');setRetryable(Boolean(identifier));
+  }
+
+  async function retryAnalysis() {
+    const identifier=activeJob.current;
+    if(!identifier)return;
+    const token=++polling.current;
+    setBusy(true);setRetryable(false);setJob('Retrying analysis…');
+    try {
+      const response=await fetch('/api/jobs/'+identifier+'/retry',{method:'POST'});
+      const status=await response.json();
+      if(!response.ok)throw new Error(typeof status.detail==='string'?status.detail:'Could not retry analysis.');
+      if(token!==polling.current)return;
+      await pollAnalysis(identifier);
+    } catch(e){if(token===polling.current){setNotice(e.message);setJob('Analysis failed.');setRetryable(true);}}
     finally{if(token===polling.current)setBusy(false);}
   }
 
@@ -364,7 +431,7 @@ function Studio() {
       ++mediaRequest.current;++polling.current;setFrames([]);
       video.current?.pause();
       if(attachMedia)setMediaUrl(next);else {setInputSource(next);setMediaUrl(null);}
-      setMedia(null);setFile(null);setBusy(false);setJob('');
+      setMedia(null);setFile(null);setBusy(false);setJob('');setIdentity(null);setIdentityOverride(false);
       setCalibration(null);setDrawing(null);setEditor(null);setSelection(null);setOffset(0);setPlaying(false);
       if(next.kind==='direct') {
         setData(emptyTimeline(next.name,[16,9],1));setSegment('match');
@@ -453,6 +520,10 @@ function Studio() {
         <p>{file?.name??inputSource?.kind??'Local review'}{data&&'  /  '+data.segments.length+' sequences'}</p></div>
       </div>
       <div className="notice" role="status">{notice}</div>
+      {identityBlocked&&<div className="notice mismatch" role="alert">
+        <strong>Source mismatch.</strong> {identity.detail} Overlays are hidden to prevent wrong-source evidence.
+        {' '}<button type="button" onClick={()=>setIdentityOverride(true)}>Use this file anyway</button>
+      </div>}
       {tab==='source'&&<section className="card analysis">
         <div className="panel-title"><div><h2>Match source</h2><p>Veo match link, YouTube video, direct video URL, or local recording</p></div></div>
         <div className="form">
@@ -486,7 +557,7 @@ function Studio() {
           <button className="primary" onClick={finishDrawing}>Use drawing</button></div>}
         <div className="stages">
           <section className="card stage"><div className="panel-title"><h2>Source video</h2>
-            <time>{format(time,true)}</time><button type="button" disabled={!source||frames.length>=3} onClick={captureCoachFrame}>Capture for LLM</button></div>
+            <time>{format(time,true)}</time><button type="button" disabled={!source||frames.length>=3||identityBlocked} onClick={captureCoachFrame}>Capture for LLM</button></div>
             <div className="screen">
               {source?<video ref={video} src={source} preload="metadata" playsInline muted={muted}
                 onLoadedMetadata={videoReady} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
@@ -530,12 +601,13 @@ function Studio() {
           <section className="card list"><div className="panel-title"><h2>Sequences</h2></div>
             {data.segments.map(s=><button key={s.id} aria-current={s===segment} onClick={()=>pickSegment(s)}>
               <time>{format(s.start)}</time><span>{s.title}</span></button>)}</section>
-          <section className="card list"><div className="panel-title"><h2>Annotations</h2><button onClick={startNew}>Add annotation</button></div>
+          <section className="card list"><div className="panel-title"><h2>Annotations</h2><button disabled={identityBlocked} onClick={startNew}>Add annotation</button></div>
             <div className="cue-list">{!cues.length&&<p className="muted">No annotations yet.</p>}
             {cues.map(c=><button key={c.id} aria-current={c.id===selection} onClick={()=>selectCue(c)}>
               <time>{format(c.start,true)}</time><span>{c.label||KINDS[c.kind][0]}</span></button>)}</div></section>
           <section className="card"><div className="panel-title"><h2>Annotation editor</h2></div>
-            {!editor?<p className="pad muted">Select an annotation or add a new one.</p>:<div className="form">
+            {identityBlocked?<p className="pad muted">Resolve or acknowledge the source mismatch before editing annotations.</p>
+              :!editor?<p className="pad muted">Select an annotation or add a new one.</p>:<div className="form">
               <label className="field">Type<select aria-label="Annotation type" value={editor.kind} onChange={e=>setEditor({...editor,kind:e.target.value})}>
                 {Object.entries(KINDS).map(([k,[name]])=><option key={k} value={k}>{name}</option>)}</select></label>
               <label className="field">Label<input value={editor.label} maxLength="120" onChange={e=>setEditor({...editor,label:e.target.value})}/></label>
@@ -574,7 +646,11 @@ function Studio() {
               onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>}
           <p className="muted">{file?.name??directSource?.name??'Attach the recording to analyze its frames.'} Full-pitch calibration requires four visible corners and a fixed camera.
             An analysis creates a new timeline, so export current edits before running it.</p>
-          <button className="primary" disabled={!canAnalyze||!detector||busy} onClick={analyze}>{busy?'Analyzing…':'Generate timeline'}</button>
+          <div className="actions">
+            <button className="primary" disabled={!canAnalyze||!detector||busy} onClick={analyze}>{busy?'Analyzing…':'Generate timeline'}</button>
+            {busy&&jobId&&<button type="button" onClick={cancelAnalysis}>Cancel analysis</button>}
+            {!busy&&retryable&&<button type="button" onClick={retryAnalysis}>Retry analysis</button>}
+          </div>
           <p role="status">{job}</p>
         </div>
       </section>}

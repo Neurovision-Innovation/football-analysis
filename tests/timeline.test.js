@@ -63,6 +63,20 @@ test('tracked anchors and source offsets have independent coordinate and time sp
   assert.equal(mediaTime(s,3050,false,2000),1.05);
 });
 
+test('source identity metadata is validated when present',()=>{
+  const data=emptyTimeline('Identity',[1280,720],1000);
+  data.source.sha256='a'.repeat(64);
+  data.source.fingerprint={algorithm:'sha256-sampled-v1',digest:'b'.repeat(64),size:10,sample_bytes:10,offsets:[0]};
+  validate(data);
+  data.source.fingerprint.digest='short';
+  assert.throws(()=>validate(data),/fingerprint/);
+  data.source.fingerprint.digest='b'.repeat(64);
+  data.source.fingerprint.offsets=[0,0];
+  assert.throws(()=>validate(data),/fingerprint/);
+  data.source.sha256='not-a-digest';
+  assert.throws(()=>validate(data),/digest/);
+});
+
 test('rejects invalid keyframes, track references and cue timing',()=>{
   const data=emptyTimeline('Invalid',[1280,720],1000);
   const cue={id:'bad',kind:'lane',label:'Out of bounds',start:100,end:1100,geometry:{image:[[3,3],[4,4]]}};

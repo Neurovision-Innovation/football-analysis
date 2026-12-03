@@ -63,6 +63,18 @@ export function validate(data) {
   }
   if (typeof data.title !== 'string' || !object(data.source)) throw new Error('Missing match or source metadata.');
   readPair(data.source.size, 'Source image');
+  if (data.source.sha256 != null && !/^[0-9a-f]{64}$/i.test(data.source.sha256)) {
+    throw new Error('Invalid source media digest.');
+  }
+  if (data.source.fingerprint != null) {
+    const f = data.source.fingerprint;
+    if (!object(f) || f.algorithm !== 'sha256-sampled-v1' || !/^[0-9a-f]{64}$/i.test(f.digest ?? '')
+      || !Number.isInteger(f.size) || f.size < 0 || !Number.isInteger(f.sample_bytes) || f.sample_bytes < 0
+      || !Array.isArray(f.offsets) || f.offsets.length > 3
+      || !f.offsets.every((n, i) => Number.isInteger(n) && n >= 0 && (!i || n > f.offsets[i - 1]))) {
+      throw new Error('Invalid source media fingerprint.');
+    }
+  }
   readPair(data.pitch, 'Pitch');
   if (data.source.offset != null && !finite(data.source.offset)) throw new Error('Invalid source timestamp offset.');
   if (!object(data.actors) || Object.entries(data.actors).some(([id, actor]) => !idOK(id) || !object(actor))) {

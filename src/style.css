@@ -25,6 +25,8 @@ main{width:min(1550px,100%);margin:auto;padding:21px 3.2vw 35px}
 .mast{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:7px}
 .mast p,.panel-title p{color:var(--muted);margin-top:3px}
 .notice{color:#c3d6c9;min-height:23px;margin-bottom:13px;font-size:13px}
+.notice.mismatch{color:#ffd5da;background:#401c25;border:1px solid #ff7d87;border-radius:8px;padding:10px 12px}
+.notice.mismatch button{margin-left:6px}
 .stages,.report-grid{display:grid;grid-template-columns:1.16fr 1fr;gap:13px}
 .card{background:var(--card);border:1px solid var(--stroke);border-radius:11px;min-width:0;overflow:hidden}
 .panel-title{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 13px;border-bottom:1px solid var(--stroke);min-height:43px}
