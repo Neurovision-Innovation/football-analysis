@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {activeCues,emptyTimeline,frameAt,geometryAt,importTimeline,mediaTime,sourceTime,validate} from '../src/timeline.js';
 
 test('public demo validates and includes timed tactics and ball observations',async()=>{
-  const data=importTimeline(JSON.parse(await readFile(new URL('../public/demo/synthetic.json',import.meta.url))));
+  const data=importTimeline(JSON.parse(await readFile(new URL('./fixtures/synthetic.json',import.meta.url))));
   const s=data.segments[0];
   assert.ok(s.frames.every(f=>f.ball?.pitch.length===2));
   assert.ok(s.cues.some(c=>c.kind==='pass'));
@@ -78,4 +78,15 @@ test('calibrated geometry can project into the opposite pane',()=>{
   const cue={geometry:{pitch:[[20,10],[30,11]]}};
   assert.deepEqual(geometryAt(cue,200,{projection:{image:matrix}},'video'),[[50,25],[70,27]]);
   assert.deepEqual(geometryAt(cue,200,{},'video'),[]);
+});
+
+test('source links distinguish hosted players from real media and do not export signed URL queries', async()=>{
+  const {parseSource,provenance}=await import('../src/sources.js');
+  const veo=parseSource('https://app.veo.co/matches/20261203-example/');
+  assert.equal(veo.kind,'veo');
+  const yt=parseSource('https://youtu.be/CH50zuS8DD0?t=30');
+  assert.match(yt.embed,/youtube-nocookie\.com\/embed\/CH50zuS8DD0$/);
+  const direct=parseSource('https://media.example/match.mp4?signature=private#t=23');
+  assert.equal(provenance(direct,'first half').url,'https://media.example/match.mp4');
+  assert.throws(()=>parseSource('javascript:alert(1)'),/HTTP/);
 });

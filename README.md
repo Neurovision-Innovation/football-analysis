@@ -1,6 +1,6 @@
 # Neurovision Football Studio
 
-A local React player and Python analysis worker for football footage. The recording stays separate from the JSON timeline. Changing a cue or shirt number never writes to the video. The included North FC–South FC demo uses generated video, tracks, and tactics. Club footage and match data are loaded separately by the operator.
+A local React player and Python analysis worker for football footage. The recording stays separate from the JSON timeline. Changing a cue or shirt number never writes to the video. The workspace starts without a recording. Generated footage and tracks are kept only as regression fixtures under `tests/fixtures`; the application does not serve them.
 
 ## Start the application
 
@@ -28,11 +28,30 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. This
 
 ## Review and edit
 
-1. **New video** opens a new recording and starts an empty timeline. For existing annotations, choose **Import JSON**, then **Attach source**. You can also import JSON after opening a new recording. Use the source offset control for a trimmed matching file. Annotations in image coordinates depend on the same framing as the analyzed recording.
+1. In **Source**, choose a recording or paste a source URL. **New video** opens a local recording and starts an empty timeline. For existing annotations, choose **Import JSON**, then **Attach source**. You can also import JSON after opening a new recording. Use the source offset control for a trimmed matching file. Annotations in image coordinates depend on the same framing as the analyzed recording.
 2. Select a sequence or a timed annotation. Overlays are evaluated at the browser's presented video time. Timeline intervals are source milliseconds and end-exclusive. The player also reads the earlier `neurovision.football-overlay` JSON as a demo-compatible import.
 3. Select **Add annotation**, choose a type and time range, and draw a line, polygon, ball point or tag. **Draw on video** records source pixels. **Draw on pitch** records field coordinates. Where a frame has supported calibration, the player projects geometry into the opposite pane. Otherwise draw once per required pane. Use the same ordered vertices for successive formation or zone keyframes to animate their shape. The player supports actor-bound endpoints loaded from JSON.
 4. Save the cue, choose **Export JSON**, and keep it beside its source MP4. Export before reload or generating a replacement timeline. This build holds on-screen edits in memory until export.
 5. The **Player report** shows track coverage, measured distance and observed peak speed when available, and a sampled position heatmap. Correct a known shirt number here. Print from this view to save a PDF.
+
+## Source URLs
+
+- **Veo match page:** paste the match URL to associate it with the workspace, then open the match in Veo. Attach the authorized Follow Cam MP4 export for analysis and drawings.
+- **YouTube:** paste a video, Shorts, or youtu.be URL to preview it in the official embedded player, subject to the video's embedding settings. Attach a copy you are authorized to use for frame analysis. The workspace does not download the YouTube stream.
+- **Direct video URL:** open an HTTP(S) link whose path ends in MP4, M4V, MOV, WebM or MKV for browser playback. **Generate timeline** reads a direct URL only when the host permits cross-origin downloads. Direct URL downloads are limited to 512 MB; for larger footage or a host that blocks downloads, attach a local copy. Browser codec support still applies.
+- **Local file:** attach an authorized download or original recording. Source descriptions and links can accompany exported timelines. Signed query strings from direct video URLs are omitted.
+
+## LLM coach
+
+Open **LLM coach**. Choose local llama.cpp/llama-swap, NVIDIA NIM, OpenRouter, or a custom OpenAI-compatible provider. Enter the API base URL up to `/v1` (or the provider's equivalent prefix), add a key if required, and choose **Load models** or enter a model ID manually. Write an analysis prompt and choose **Run prompt**. With no timeline evidence the response can plan an analysis. From a timeline, the request includes a summary of the selected sequence, evidence IDs, measurements where available and coach-authored annotations. Report evidence links seek to source time. An LLM does not decode a Veo watch page or create measurements.
+
+The provider receives the prompt, source description and compact evidence summary, without attached footage. A key is used for the current browser session and forwarded by the local server to the selected provider. It is not stored in timelines or on disk. Keep the API bound to loopback and use HTTPS for cloud providers. Local HTTP may be used for a trusted LAN llama.cpp endpoint.
+
+### Provider endpoints
+
+- NVIDIA NIM: `https://integrate.api.nvidia.com/v1`
+- OpenRouter: `https://openrouter.ai/api/v1`
+- llama.cpp/llama-swap: supply the address that is reachable from the Football Studio Python server.
 
 ## Analyze a new recording
 

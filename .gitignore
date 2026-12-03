@@ -14,6 +14,6 @@ data/
 *.mov
 *.mkv
 *.webm
-!public/demo/synthetic.mp4
+!tests/fixtures/synthetic.mp4
 *.timeline.json
 Football_Studio_Player.html
