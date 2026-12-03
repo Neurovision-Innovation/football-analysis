@@ -60,6 +60,31 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(payload["source_description"],"Test source description")
             self.assertNotIn("test-key",str(payload))
 
+    def test_vision_request_carries_image_and_resolves_source_time(self):
+        findings=[{"text":"Visible arrangement","evidence_ids":["vision-frame-1"]}]
+        with local_provider(findings) as (base, requests):
+            # A JPEG marker envelope suffices for the transport fixture.
+            jpeg="/9j/2Q=="
+            options=ReportRequest(provider=Provider(base_url=base),model="test-vision",prompt="Review",
+                                  frames=[{"t":3210,"jpeg":jpeg}])
+            result=write_report(options)
+            payload=requests[0][2]["messages"][1]["content"]
+            self.assertEqual(payload[2],{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+jpeg}})
+            self.assertEqual(result["findings"][0]["evidence"][0]["start_ms"],3210)
+            self.assertNotIn(jpeg,str(result))
+
+    def test_invalid_images_and_duplicate_frame_ids_are_not_sent(self):
+        with local_provider([]) as (base, requests):
+            options=ReportRequest(provider=Provider(base_url=base),model="test-vision",prompt="Review",
+                                  frames=[{"t":12,"jpeg":"aGVsbG8="}])
+            with self.assertRaisesRegex(ProviderError,"Only JPEG"):
+                write_report(options)
+            options.frames[0].jpeg="/9j/2Q=="
+            options.evidence=[{"id":"vision-frame-1","detail":"Collision","start_ms":0}]
+            with self.assertRaisesRegex(ProviderError,"duplicates"):
+                write_report(options)
+            self.assertEqual(requests,[])
+
     def test_rejects_invented_citation(self):
         with local_provider([{"text":"Unsupported","evidence_ids":["missing"]}]) as (base,_):
             with self.assertRaisesRegex(ProviderError,"not supplied"):
