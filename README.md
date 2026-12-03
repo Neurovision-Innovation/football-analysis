@@ -47,6 +47,20 @@ Open **LLM coach**. Choose local llama.cpp/llama-swap, NVIDIA NIM, OpenRouter, o
 
 The provider receives the prompt, source description and compact evidence summary, without attached footage. A key is used for the current browser session and forwarded by the local server to the selected provider. It is not stored in timelines or on disk. Keep the API bound to loopback and use HTTPS for cloud providers. Local HTTP may be used for a trusted LAN llama.cpp endpoint.
 
+### Windows CUDA vision server
+
+Run from the repository root in PowerShell. The launcher looks for a recent CUDA-enabled native llama.cpp server on PATH, in a running local llama.cpp process, or in its own application folder. Use `-LlamaServerPath` for an existing binary in another folder. With `-InstallLlamaCpp` it can install the official Windows x64 CUDA build and matching runtime in the application folder if needed.
+
+```powershell
+.\tools\Start-FootballVision.ps1 -InstallLlamaCpp -Model 2B -LongContext
+```
+
+The launcher verifies both Qwen weight files using pinned SHA-256 values. It listens locally at `http://127.0.0.1:8081/v1` and prints the active model ID and log locations. Pass `-ImagePath 'D:\path\frame.jpg'` for a real multimodal request. The **LLM coach** can use this endpoint for text reports. Uploading frames from the Football Studio GUI is a separate integration.
+
+The default context is 4,096 tokens. `-LongContext` requests 32,768 and selects an 8-bit KV cache on the GPU. Use `-ContextSize 65536` to try a larger window, or `-CpuKvCache -CpuProjector` to use more RAM when VRAM is tight. Context size is a request and sustained inference depends on the available RAM, VRAM and image sizes. The launcher uses one concurrent slot. If a matching server already owns the port it reuses that server with its existing settings. Restart that server or select an unused port to change memory settings.
+
+Reproduce the launcher checks with `python tools/test_vision_launcher.py` and PowerShell on PATH. The test service verifies the HTTP contract without running GPU inference.
+
 ### Provider endpoints
 
 - NVIDIA NIM: `https://integrate.api.nvidia.com/v1`
