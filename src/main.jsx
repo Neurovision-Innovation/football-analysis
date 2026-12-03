@@ -2,9 +2,10 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {activeCues,emptyTimeline,importTimeline,KINDS,mediaTime,sourceTime,validate} from './timeline';
 import {canvasPoint,paint,paintHeat} from './draw';
+import Coach from './Coach';
+import {downloadSource,parseSource,provenance} from './sources';
 import './style.css';
 
-const demoFile='synthetic';
 const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true};
 const pointsNeeded={attack:2,defence:2,buildup:2,recovery:2,transition:2,pass:2,lane:2,
   space:3,hole:3,highlight:1,tag:1,ball:1,phase:0,calibrate:4};
@@ -91,12 +92,13 @@ function Report({data,onIdentity}) {
 }
 
 function Studio() {
-  const [data,setData]=useState(null), [segmentId,setSegment]=useState(null), [demo,setDemo]=useState(false);
+  const [data,setData]=useState(null), [segmentId,setSegment]=useState(null);
   const [media,setMedia]=useState(null), [file,setFile]=useState(null), [offset,setOffset]=useState(0);
   const [layers,setLayers]=useState(baseLayers), [playing,setPlaying]=useState(false);
   const [rate,setRate]=useState(1), [muted,setMuted]=useState(false), [time,setTime]=useState(0);
   const [notice,setNotice]=useState(''), [job,setJob]=useState(''), [busy,setBusy]=useState(false);
-  const [tab,setTab]=useState('review'), [setup,setSetup]=useState(initialSetup);
+  const [tab,setTab]=useState('source'), [setup,setSetup]=useState(initialSetup);
+  const [link,setLink]=useState(''), [inputSource,setInputSource]=useState(null), [mediaUrl,setMediaUrl]=useState(null), [description,setDescription]=useState('');
   const [calibration,setCalibration]=useState(null), [drawing,setDrawing]=useState(null);
   const [selection,setSelection]=useState(null), [editor,setEditor]=useState(null);
   const [detector,setDetector]=useState(null);
@@ -106,10 +108,12 @@ function Studio() {
   const segment=data?.segments.find(s=>s.id===segmentId)??data?.segments[0];
   const cues=segment?.cues??[];
   const phase=segment?activeCues(segment,time).filter(c=>c.kind==='phase').at(-1):null;
-  const source=demo?(window.footballDemo?.media[demoFile]??'/demo/'+demoFile+'.mp4'):media;
+  const directSource=mediaUrl??(inputSource?.kind==='direct'?inputSource:null);
+  const source=media??directSource?.url;
+  const canAnalyze=Boolean(file||directSource);
   const selected=cues.find(c=>c.id===selection);
   const renderState=useRef();
-  renderState.current={data,segment,layers,drawing,source,demo,offset};
+  renderState.current={data,segment,layers,drawing,source,offset};
 
   function render(t) {
     const s=renderState.current;
@@ -134,7 +138,7 @@ function Studio() {
     t=Math.min(segment.end,Math.max(segment.start,t));
     const v=video.current;
     if(v&&source&&v.readyState>=1) {
-      const at=mediaTime(segment,t,demo,offset);
+      const at=mediaTime(segment,t,false,offset);
       if(at<-.02 || at>v.duration+.04) {
         setNotice('That timestamp is outside this media file. Check the source offset.');
         return;
@@ -144,28 +148,7 @@ function Studio() {
     postTime(t,true);
   }
 
-  async function loadDemo() {
-    const token=++mediaRequest.current;
-    try {
-      let raw=window.footballDemo?.timeline;
-      if(!raw) {
-        const res=await fetch('/demo/synthetic.json');
-        if(!res.ok) throw new Error('Demo files are unavailable.');
-        raw=await res.json();
-      }
-      const next=importTimeline(raw);
-      if(token!==mediaRequest.current)return;
-      polling.current++;
-      setBusy(false);setJob('');
-      setDemo(true);setFile(null);setMedia(null);setOffset(0);setCalibration(null);
-      setData(next);setSegment(next.segments[0].id);setSelection(null);setEditor(null);setDrawing(null);
-      setTab('review');seekNext.current=next.segments[0].start;postTime(next.segments[0].start,true);
-      setNotice('Synthetic demo · The recording, trajectories and match events are generated examples.');
-    } catch(e) {if(token===mediaRequest.current)setNotice(e.message);}
-  }
-
   useEffect(()=>{
-    loadDemo();
     if(window.location.protocol!=='file:')fetch('/api/health').then(r=>r.ok?r.json():null).then(info=>setDetector(info?.detector??null)).catch(()=>{});
   },[]);
 
@@ -194,7 +177,7 @@ function Studio() {
       if(stopped)return;
       const state=renderState.current;
       if(state.segment.id===token && state.source===source && !v.seeking && v.readyState>=2) {
-        const t=sourceTime(state.segment,useVideo?info.mediaTime:v.currentTime,state.demo,state.offset);
+        const t=sourceTime(state.segment,useVideo?info.mediaTime:v.currentTime,false,state.offset);
         if(t>=state.segment.end && !v.paused) v.pause();
         if(useVideo || frameTime.current!==t)postTime(t);
       }
@@ -207,10 +190,10 @@ function Studio() {
   function videoReady() {
     const v=video.current;
     if(newFile.current&&v.duration>0) {
-      const keep=newFile.current.attach;
+      const {attach:keep,name}=newFile.current;
       newFile.current=null;
       if(!keep) {
-        const timeline=emptyTimeline(file.name.replace(/\.[^.]*$/,''),[v.videoWidth,v.videoHeight],
+        const timeline=emptyTimeline(name.replace(/\.[^.]*$/,''),[v.videoWidth,v.videoHeight],
           Math.round(v.duration*1000));
         setData(timeline);setSegment('match');postTime(0,true);
         return;
@@ -228,9 +211,10 @@ function Studio() {
     if(!f)return;
     ++mediaRequest.current;++polling.current;
     setBusy(false);setJob('');
-    setDemo(false);setFile(f);setMedia(URL.createObjectURL(f));
+    setFile(f);setMedia(URL.createObjectURL(f));setMediaUrl(null);
     setOffset(attach?(data?.source.offset??0):0);setCalibration(null);
-    newFile.current={attach};
+    if(!attach || !data)setData(emptyTimeline(f.name,[16,9],1));
+    newFile.current={attach:attach&&Boolean(data),name:f.name};
     seekNext.current=attach?segment?.start??0:0;
     setDrawing(null);setSelection(null);setEditor(null);setTab('review');
     setNotice(attach?'Source attached to the current timeline.':'Recording opened. Draw annotations or run local analysis.');
@@ -242,7 +226,8 @@ function Studio() {
     try {
       const loaded=importTimeline(JSON.parse(await f.text()));
       ++mediaRequest.current;++polling.current;
-      setBusy(false);setJob('');setData(loaded);setDemo(false);
+      setBusy(false);setJob('');setData(loaded);
+      setDescription(loaded.source.provenance?.description??description);
       setOffset(loaded.source.offset??0);setCalibration(null);setEditor(null);setDrawing(null);
       setSelection(null);setSegment(loaded.segments[0].id);setTab('review');
       seekNext.current=loaded.segments[0].start;
@@ -259,14 +244,12 @@ function Studio() {
     video.current?.pause();
     setSegment(s.id);setEditor(null);setDrawing(null);setSelection(null);
     seekNext.current=s.start;postTime(s.start,true);
-    if(!demo&&video.current?.readyState>=1) {
+    if(video.current?.readyState>=1) {
       const target=mediaTime(s,s.start,false,offset);
       if(target>=0&&target<=video.current.duration)video.current.currentTime=target;
       else setNotice('This sequence lies outside the attached media.');
     }
-    if(demo&&video.current?.readyState>=1) {
-      video.current.currentTime=mediaTime(s,s.start,true,offset);
-    }
+
   }
 
   function updateCues(nextCues) {
@@ -336,7 +319,7 @@ function Studio() {
 
   async function analyze() {
     const token=++polling.current;
-    setBusy(true);setJob('Uploading source…');
+    setBusy(true);setJob(file?'Uploading source…':'Downloading source…');
     const config={title:data?.title,offset,pitch:[Number(setup.length),Number(setup.width)],
       sampleHz:Number(setup.sampleHz),teams:[
         {id:'a',name:setup.teamA,color:setup.colorA,classify:setup.classify},
@@ -344,7 +327,9 @@ function Studio() {
     if(calibration) config.calibration={mode:'fixed',image:calibration,start:Number(setup.calStart)*1000,end:Number(setup.calEnd)*1000};
     try {
       const request=new FormData();
-      request.append('file',file);request.append('options',JSON.stringify(config));
+      const recording=file??await downloadSource(directSource);
+      if(token!==polling.current)return;
+      request.append('file',recording);request.append('options',JSON.stringify(config));
       const response=await fetch('/api/jobs',{method:'POST',body:request});
       const result=await response.json();
       if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'Could not submit analysis.');
@@ -360,6 +345,7 @@ function Studio() {
           if(!timeline.ok)throw new Error('Could not read the generated timeline.');
           const generated=importTimeline(await timeline.json());
           if(token!==polling.current)return;
+          generated.source.provenance=provenance(inputSource,description);
           setData(generated);setSegment(generated.segments[0].id);
           setSelection(null);setEditor(null);setDrawing(null);setTab('review');
           seekNext.current=generated.segments[0].start;setNotice(generated.coverage);break;
@@ -368,6 +354,27 @@ function Studio() {
       }
     } catch(e){if(token===polling.current){setNotice(e.message);setJob('Analysis failed.');}}
     finally{if(token===polling.current)setBusy(false);}
+  }
+
+  function openLink(attachMedia=false) {
+    try {
+      const next=parseSource(link);
+      if(attachMedia && next.kind!=='direct')throw new Error('To attach media to a hosted match, supply a direct video file URL.');
+      ++mediaRequest.current;++polling.current;
+      video.current?.pause();
+      if(attachMedia)setMediaUrl(next);else {setInputSource(next);setMediaUrl(null);}
+      setMedia(null);setFile(null);setBusy(false);setJob('');
+      setCalibration(null);setDrawing(null);setEditor(null);setSelection(null);setOffset(0);setPlaying(false);
+      if(next.kind==='direct') {
+        setData(emptyTimeline(next.name,[16,9],1));setSegment('match');
+        newFile.current={attach:false,name:next.name};
+        seekNext.current=0;setTab('review');setNotice('Direct recording selected.');
+      } else {
+        setData(null);setSegment(null);newFile.current=null;seekNext.current=null;setTab('source');
+        setNotice(next.kind==='veo'?'Veo match linked. Open it in Veo or attach the authorized Follow Cam export.':
+          'YouTube source linked. Use the embedded player to review, or attach authorized footage for frame analysis.');
+      }
+    } catch(e) {setNotice(e.message);}
   }
 
   function updateShirt(id,value) {
@@ -397,13 +404,13 @@ function Studio() {
   return <>
     <header className="appbar">
       <div className="brand"><div className="logo" aria-hidden="true">N</div><div><strong>Neurovision</strong><small>Football Studio</small></div></div>
-      <nav aria-label="Workspace">{[['review','Review'],['analysis','Analyze'],['report','Player report']].map(([key,title])=>
+      <nav aria-label="Workspace">{[['source','Source'],['review','Review'],['analysis','Analyze'],['report','Player report'],['coach','LLM coach']].map(([key,title])=>
         <button key={key} className={tab===key?'active':''} onClick={()=>switchTab(key)}>{title}</button>)}</nav>
       <div className="files">
         <button onClick={()=>{setAttach(false);mediaInput.current.click();}}>New video</button>
         <button onClick={()=>{setAttach(true);mediaInput.current.click();}}>Attach source</button>
         <button onClick={()=>overlayInput.current.click()}>Import JSON</button>
-        <button className="primary" disabled={!data} onClick={()=>exportJson({...data,source:{...data.source,offset}})}>Export JSON</button>
+        <button className="primary" disabled={!data} onClick={()=>exportJson({...data,source:{...data.source,offset,provenance:provenance(inputSource,description)??data.source.provenance}})}>Export JSON</button>
         <input ref={mediaInput} type="file" accept="video/*,.mkv,.mov" aria-label="Video file" hidden
           onChange={e=>{openMedia(e.target.files[0],attach);e.target.value='';}}/>
         <input ref={overlayInput} type="file" accept=".json,application/json" aria-label="Annotation JSON" hidden
@@ -412,10 +419,35 @@ function Studio() {
     </header>
     <main>
       <div className="mast"><div><h1>{data?.title??'Football Studio'}</h1>
-        <p>{demo?'Synthetic demo':file?.name??'Local review'}{data&&'  /  '+data.segments.length+' sequences'}</p></div>
-        <button onClick={loadDemo}>Load sample match</button>
+        <p>{file?.name??inputSource?.kind??'Local review'}{data&&'  /  '+data.segments.length+' sequences'}</p></div>
       </div>
       <div className="notice" role="status">{notice}</div>
+      {tab==='source'&&<section className="card analysis">
+        <div className="panel-title"><div><h2>Match source</h2><p>Veo match link, YouTube video, direct video URL, or local recording</p></div></div>
+        <div className="form">
+          <label className="field">Source URL<input type="url" value={link} onChange={e=>setLink(e.target.value)}
+            placeholder="https://…" onKeyDown={e=>{if(e.key==='Enter')openLink();}}/></label>
+          <div className="actions"><button className="primary" disabled={!link.trim()} onClick={()=>openLink()}>Open link</button>
+            <button onClick={()=>{setAttach(false);mediaInput.current.click();}}>Choose recording</button>
+            {['youtube','veo'].includes(inputSource?.kind)&&<button disabled={!link.trim()}
+              onClick={()=>openLink(true)}>Attach direct media URL</button>}</div>
+          <label className="field">Source description<textarea maxLength="3000" value={description}
+            placeholder="Teams, competition, period, point of interest, or footage notes"
+            onChange={e=>setDescription(e.target.value)}/></label>
+          {inputSource?.kind==='veo'&&<div>
+            <a href={inputSource.url} target="_blank" rel="noreferrer">Open match in Veo</a>
+            <p className="muted">Attach the authorized Follow Cam MP4 export for frame analysis and overlays.</p>
+          </div>}
+          {inputSource?.kind==='youtube'&&<div>
+            <iframe className="media-preview" title="YouTube source preview" src={inputSource.embed}
+              referrerPolicy="strict-origin-when-cross-origin" allow="encrypted-media; picture-in-picture; web-share" allowFullScreen/>
+            <a href={inputSource.url} target="_blank" rel="noreferrer">Watch on YouTube</a>
+            <p className="muted">Attach an authorized copy of the recording for frame analysis and overlays.</p>
+          </div>}
+          {directSource&&<button onClick={()=>switchTab('review')}>Open video player</button>}
+        </div>
+      </section>}
+      {tab==='review'&&!data&&<section className="card pad">Open a source or import a timeline to begin.</section>}
       {tab==='review'&&data&&segment&&<>
         {drawing&&<div className="drawingbar"><strong>{drawingHelp}</strong><span>{drawing.points.length} points</span>
           <button onClick={()=>setDrawing({...drawing,points:drawing.points.slice(0,-1)})}>Undo point</button>
@@ -427,7 +459,7 @@ function Studio() {
             <div className="screen">
               {source?<video ref={video} src={source} preload="metadata" playsInline muted={muted}
                 onLoadedMetadata={videoReady} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
-                onSeeked={()=>{if(video.current)postTime(sourceTime(segment,video.current.currentTime,demo,offset),true);}}
+                onSeeked={()=>{if(video.current)postTime(sourceTime(segment,video.current.currentTime,false,offset),true);}}
                 onError={()=>setNotice('The browser could not play this format. Attach a clean H.264 MP4 copy with matching timing.')}/>
               :<span>Attach the source video for this timeline.</span>}
               <canvas ref={videoCanvas} className={drawing?.view==='video'?'drawing':''}
@@ -435,7 +467,7 @@ function Studio() {
             </div>
             <div className="panel-foot"><label><input type="checkbox" checked={layers.video}
               onChange={e=>setLayers({...layers,video:e.target.checked})}/> Draw on video</label>
-              {!demo&&<label>Source offset (s)<input type="number" step=".001" value={offset/1000}
+              {<label>Source offset (s)<input type="number" step=".001" value={offset/1000}
                 onChange={e=>{const n=Number(e.target.value)*1000;setOffset(n);if(video.current)postTime(n+video.current.currentTime*1000,true);}}/></label>}</div>
           </section>
           <section className="card stage"><div className="panel-title"><h2>Top-down radar</h2>
@@ -503,19 +535,22 @@ function Studio() {
             <input type="number" min="1" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
           <label className="field">Analysis samples per second<input type="number" min="2" max="12" value={setup.sampleHz}
             onChange={e=>setSetup({...setup,sampleHz:e.target.value})}/></label>
-          <div className="actions"><button disabled={!file||!segment} onClick={()=>{setTab('review');draw('video',false,'calibrate');}}>
+          <div className="actions"><button disabled={!canAnalyze||!segment} onClick={()=>{setTab('review');draw('video',false,'calibrate');}}>
             {calibration?'Replace fixed-camera corners':'Mark fixed-camera corners'}</button>
             {calibration&&<button onClick={()=>setCalibration(null)}>Clear corners</button>}</div>
           {calibration&&<div className="two">{[['calStart','Calibration start (source s)'],['calEnd','Calibration end (source s)']].map(([key,label])=>
             <label key={key} className="field">{label}<input type="number" step=".001" value={setup[key]}
               onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>}
-          <p className="muted">{file?.name??'Open a local video to analyze.'} Full-pitch calibration requires four visible corners and a fixed camera.
+          <p className="muted">{file?.name??directSource?.name??'Attach the recording to analyze its frames.'} Full-pitch calibration requires four visible corners and a fixed camera.
             An analysis creates a new timeline, so export current edits before running it.</p>
-          <button className="primary" disabled={!file||!detector||busy} onClick={analyze}>{busy?'Analyzing…':'Generate timeline'}</button>
+          <button className="primary" disabled={!canAnalyze||!detector||busy} onClick={analyze}>{busy?'Analyzing…':'Generate timeline'}</button>
           <p role="status">{job}</p>
         </div>
       </section>}
       {tab==='report'&&data&&<Report data={data} onIdentity={updateShirt}/>}
+      {tab==='report'&&!data&&<section className="card pad">Open an analyzed recording to view player metrics.</section>}
+      <Coach data={data} segment={segment} description={description} hidden={tab!=='coach'}
+        available={Boolean(detector)} onSeek={timestamp=>{seekNext.current=timestamp;postTime(timestamp,true);setTab('review');}}/>
     </main>
   </>;
 }

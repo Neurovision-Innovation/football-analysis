@@ -1,0 +1,106 @@
+import React,{useMemo,useState} from 'react';
+import {KINDS} from './timeline';
+
+const providers = {
+  local:{title:'Local llama.cpp / llama-swap',base:''},
+  nvidia:{title:'NVIDIA NIM',base:'https://integrate.api.nvidia.com/v1'},
+  openrouter:{title:'OpenRouter',base:'https://openrouter.ai/api/v1'},
+  custom:{title:'Custom OpenAI-compatible provider',base:''},
+};
+
+export function buildEvidence(data, segment) {
+  if (!data || !segment) return [];
+  const evidence=[];
+  const ticks=segment.frames.filter(f=>f.t>=segment.start&&f.t<segment.end);
+  const players=new Set();
+  let world=0,ball=0;
+  const speeds=new Map();
+  for (const f of ticks) {
+    for (const [id,p] of Object.entries(f.players)) {
+      players.add(id);
+      if (p.pitch && Number.isFinite(p.speed) && p.speed>=0 && (!speeds.has(id)||p.speed>speeds.get(id).speed)) {
+        speeds.set(id,{speed:p.speed,t:f.t});
+      }
+    }
+    if (Object.values(f.players).some(p=>p.pitch)) world++;
+    if (f.ball?.image||f.ball?.pitch) ball++;
+  }
+  if (ticks.length) {
+    evidence.push({id:'coverage',start_ms:segment.start,detail:
+      `Reviewed segment ${segment.title}. ${ticks.length} sampled frames, ${players.size} candidate track IDs, ${world} frames with pitch positions, ${ball} frames with a ball observation. ${data.coverage??''}`.slice(0,1500)});
+  }
+  for (const [index,[id,peak]] of [...speeds].sort((a,b)=>b[1].speed-a[1].speed).slice(0,12).entries()) {
+    const actor=data.actors[id];
+    const label=actor?.shirt!=null?`shirt ${actor.shirt}, track ${id}`:`unverified track ${id}`;
+    evidence.push({id:'speed-'+index,start_ms:peak.t, detail:
+      `Peak available calibrated speed estimate for ${label}: ${peak.speed.toFixed(1)} km/h at ${peak.t} ms. Covers observed samples in this sequence only.`});
+  }
+  for(const [index,cue] of segment.cues.slice(0,100).entries()) {
+    const name=KINDS[cue.kind]?.[0]??cue.kind;
+    evidence.push({id:'cue-'+index,start_ms:cue.start,detail:
+      `Timeline annotation (${name}), ${cue.start}–${cue.end} ms: ${cue.label}. ${cue.note??''}`.slice(0,1500)});
+  }
+  return evidence;
+}
+
+export default function Coach({data,segment,description,hidden,onSeek,available}) {
+  const [kind,setKind]=useState('local'),[base,setBase]=useState(''),[key,setKey]=useState('');
+  const [model,setModel]=useState(''),[models,setModels]=useState([]),[prompt,setPrompt]=useState('');
+  const [state,setState]=useState(''),[busy,setBusy]=useState(false),[report,setReport]=useState(null);
+  const chosen=providers[kind];
+  const evidence=useMemo(()=>buildEvidence(data,segment),[data,segment]);
+
+  async function send(resource) {
+    setBusy(true);setState(resource==='models'?'Loading models…':'Generating report…');
+    if(resource==='models')setModels([]);
+    else setReport(null);
+    const provider={base_url:base.trim()||chosen.base,api_key:key};
+    const payload=resource==='models'?provider:{provider,model:model.trim(),prompt:prompt.trim(),description,evidence};
+    try {
+      const response=await fetch('/api/llm/'+resource,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
+      });
+      const result=await response.json();
+      if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'Check the provider and request fields.');
+      if(resource==='models') {
+        setModels(result.models);
+        const first=result.models.find(m=>/^(loaded|running|ready|active)$/i.test(m.status??''));
+        setModel(current=>current||(first?.id??(result.models.length===1?result.models[0].id:'')));
+        setState(result.models.length+' models returned. Choose one to run the task.');
+      } else {
+        setReport(result);setState('Report generated.');
+      }
+    } catch(e) {setState(e.message);}
+    finally{setBusy(false);}
+  }
+
+  return <section className="card analysis" hidden={hidden}>
+    <div className="panel-title"><div><h2>Coach with an LLM</h2><p>{evidence.length?
+      evidence.length+' evidence items from the selected sequence':'No timeline evidence yet. Ask for an analysis plan.'}</p></div></div>
+    <div className="form">
+      <label className="field">Provider<select value={kind} disabled={busy} onChange={e=>{
+        setKind(e.target.value);setBase('');setKey('');setModel('');setModels([]);setReport(null);setState('');
+      }}>{Object.entries(providers).map(([id,p])=><option key={id} value={id}>{p.title}</option>)}</select></label>
+      <label className="field">Provider base URL<input type="url" value={base} placeholder={chosen.base||'http://host:8080/v1'}
+        disabled={busy} onChange={e=>{setBase(e.target.value);setModels([]);setModel('');setReport(null);}}/></label>
+      <label className="field">API key (if required)<input type="password" autoComplete="new-password" value={key}
+        disabled={busy} onChange={e=>setKey(e.target.value)}/></label>
+      <div className="actions"><button disabled={busy||!available||!(base.trim()||chosen.base)} onClick={()=>send('models')}>Load models</button></div>
+      {models.length>0&&<label className="field">Available models<select aria-label="Available models" value={models.some(m=>m.id===model)?model:''}
+        disabled={busy} onChange={e=>setModel(e.target.value)}><option value="">Select a model</option>
+        {models.map(m=><option key={m.id} value={m.id}>{m.id}{m.status?' · '+m.status:''}</option>)}</select></label>}
+      <label className="field">Model ID<input value={model} maxLength="240" disabled={busy} onChange={e=>setModel(e.target.value)}/></label>
+      <label className="field">Analysis prompt<textarea value={prompt} maxLength="6000" disabled={busy}
+        placeholder="Which passing options were annotated, and what should we verify in the video?"
+        onChange={e=>setPrompt(e.target.value)}/></label>
+      <p className="muted">{available?'The selected provider receives your prompt, source description and a text evidence summary. API keys stay in this session.':'Start the Football Studio server to use an LLM.'}</p>
+      <button className="primary" disabled={busy||!available||!(base.trim()||chosen.base)||!model.trim()||!prompt.trim()} onClick={()=>send('report')}>Run prompt</button>
+      <p role="status">{state}</p>
+      {report&&<article className="llm-result"><h3>Coaching response</h3><p>{report.summary}</p>
+        {report.findings.length>0&&<ul>{report.findings.map((item,index)=><li key={index}>{item.text}
+          <div className="actions">{item.evidence.map(e=>e.start_ms==null?null:<button key={e.id}
+            onClick={()=>onSeek(e.start_ms)}>{(e.start_ms/1000).toFixed(2)} s</button>)}</div></li>)}</ul>}
+        {report.limitations.length>0&&<><h3>Evidence limits</h3><ul>{report.limitations.map((text,index)=><li key={index}>{text}</li>)}</ul></>}</article>}
+    </div>
+  </section>;
+}

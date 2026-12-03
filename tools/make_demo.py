@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "public" / "demo"
+OUT = ROOT / "tests" / "fixtures"
 WIDTH, HEIGHT, SECONDS, FPS = 640, 384, 10, 20
 PITCH = (105, 68)
 ACTORS = {

@@ -8,11 +8,12 @@ import re
 from threading import Lock
 from uuid import uuid4
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .analysis import analyze
+from .llm import Provider, ProviderError, ReportRequest, list_models, write_report
 
 ROOT = Path(__file__).resolve().parents[1]
 JOBS = Path(os.environ.get("FOOTBALL_DATA", ROOT / "data")).resolve()
@@ -48,6 +49,33 @@ def run(job, source, options):
     finally:
         with PERMIT:
             pending -= 1
+
+
+
+@app.middleware("http")
+async def restrict_browser_writes(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if (request.method == "POST" and request.url.path.startswith("/api/") and origin
+            and origin != f"{request.url.scheme}://{request.headers.get('host')}"):
+        return JSONResponse({"detail":"Use the Football Studio page on the same origin."}, status_code=403)
+    return await call_next(request)
+
+
+@app.post("/api/llm/models")
+def llm_models(provider: Provider):
+    try:
+        return {"models":list_models(provider)}
+    except ProviderError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
+
+@app.post("/api/llm/report")
+def llm_report(options: ReportRequest):
+    try:
+        return write_report(options)
+    except ProviderError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
 
 
 @app.get("/api/health")
