@@ -55,7 +55,7 @@ Run from the repository root in PowerShell. The launcher looks for a recent CUDA
 .\tools\Start-FootballVision.ps1 -InstallLlamaCpp -Model 2B -LongContext
 ```
 
-The launcher verifies both Qwen weight files using pinned SHA-256 values. It listens locally at `http://127.0.0.1:8081/v1` and prints the active model ID and log locations. Pass `-ImagePath 'D:\path\frame.jpg'` for a real multimodal request. The **LLM coach** can use this endpoint for text reports. Uploading frames from the Football Studio GUI is a separate integration.
+The launcher verifies both Qwen weight files using pinned SHA-256 values. It listens locally at `http://127.0.0.1:8081/v1` and prints the active model ID and log locations. Pass `-ImagePath 'D:\path\frame.jpg'` for a real multimodal request. The **LLM coach** can use this endpoint for text reports or captured frames. Pause the recording, choose **Capture for LLM**, select the vision model, then run the prompt with frames. Up to three snapshots are sent only when you choose to run the prompt. If the browser restricts frame capture, attach an authorized local copy.
 
 The default context is 4,096 tokens. `-LongContext` requests 32,768 and selects an 8-bit KV cache on the GPU. Use `-ContextSize 65536` to try a larger window, or `-CpuKvCache -CpuProjector` to use more RAM when VRAM is tight. Context size is a request and sustained inference depends on the available RAM, VRAM and image sizes. The launcher uses one concurrent slot. If a matching server already owns the port it reuses that server with its existing settings. Restart that server or select an unused port to change memory settings.
 
@@ -95,3 +95,5 @@ python -m compileall -q backend
 ```
 
 See [Timeline format](TIMELINE.md) for the format consumed by the player. Build an offline review player with `python make_standalone.py Football_Studio_Player.html` after the frontend build. Regenerate the synthetic example with `python tools/make_demo.py` and FFmpeg on PATH. Use the application server for automatic detection.
+
+See the [forensic audit and implementation plan](docs/forensic-implementation-plan.md) for missing integrations, acceptance gates, and the coding-agent brief.

@@ -2,7 +2,7 @@
 
 ## Available
 
-The local web application can ingest video, run a people detector, import and edit timed JSON, draw synchronized video and radar overlays, and report supported position and speed observations. The built-in demonstration is synthetic. The worker supports an optional user-supplied YOLO model and reviewed calibration for a fixed wide camera.
+The local web application can ingest video, run a people detector, import and edit timed JSON, draw synchronized video and radar overlays, and report supported position and speed observations. Synthetic media is a regression fixture. The worker supports an optional user-supplied YOLO model and reviewed calibration for a fixed wide camera.
 
 ## Next milestones and acceptance criteria
 
@@ -12,3 +12,5 @@ The local web application can ingest video, run a people detector, import and ed
 4. **Full-match validation.** Test an unseen continuous Veo match, separate matches from other grounds and camera conditions, and an independent non-Veo source. Measure playback alignment, detector and calibration performance, queue recovery, and coverage. Report unmeasured intervals instead of estimating missing match evidence.
 
 Keep match media, team data, model weights and credentials out of repository history.
+
+Production priorities, test gates and a coding-agent brief are in the [forensic implementation plan](docs/forensic-implementation-plan.md).

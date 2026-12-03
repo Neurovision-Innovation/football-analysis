@@ -102,6 +102,7 @@ function Studio() {
   const [calibration,setCalibration]=useState(null), [drawing,setDrawing]=useState(null);
   const [selection,setSelection]=useState(null), [editor,setEditor]=useState(null);
   const [detector,setDetector]=useState(null);
+  const [frames,setFrames]=useState([]);
   const video=useRef(), videoCanvas=useRef(), radar=useRef(), overlayInput=useRef(), mediaInput=useRef();
   const seekNext=useRef(null), frameTime=useRef(null), mediaRequest=useRef(0), polling=useRef(0), lastUpdate=useRef(0);
   const newFile=useRef(null);
@@ -209,7 +210,7 @@ function Studio() {
 
   function openMedia(f,attach=false) {
     if(!f)return;
-    ++mediaRequest.current;++polling.current;
+    ++mediaRequest.current;++polling.current;setFrames([]);
     setBusy(false);setJob('');
     setFile(f);setMedia(URL.createObjectURL(f));setMediaUrl(null);
     setOffset(attach?(data?.source.offset??0):0);setCalibration(null);
@@ -225,7 +226,7 @@ function Studio() {
     if(f.size>150*1024*1024) {setNotice('Timeline exceeds the 150 MB local import limit.');return;}
     try {
       const loaded=importTimeline(JSON.parse(await f.text()));
-      ++mediaRequest.current;++polling.current;
+      ++mediaRequest.current;++polling.current;setFrames([]);
       setBusy(false);setJob('');setData(loaded);
       setDescription(loaded.source.provenance?.description??description);
       setOffset(loaded.source.offset??0);setCalibration(null);setEditor(null);setDrawing(null);
@@ -360,7 +361,7 @@ function Studio() {
     try {
       const next=parseSource(link);
       if(attachMedia && next.kind!=='direct')throw new Error('To attach media to a hosted match, supply a direct video file URL.');
-      ++mediaRequest.current;++polling.current;
+      ++mediaRequest.current;++polling.current;setFrames([]);
       video.current?.pause();
       if(attachMedia)setMediaUrl(next);else {setInputSource(next);setMediaUrl(null);}
       setMedia(null);setFile(null);setBusy(false);setJob('');
@@ -391,6 +392,36 @@ function Studio() {
       if(v.ended || time>=segment.end)seek(segment.start);
       v.play().catch(e=>setNotice(e.message));
     } else v.pause();
+  }
+
+  function captureCoachFrame() {
+    const v=video.current;
+    if (!v || v.readyState<2 || v.seeking) {
+      setNotice('Wait for a decoded video frame before capturing it.');
+      return;
+    }
+    v.pause();
+    const t=Math.round(v.currentTime*1000+offset);
+    if (!Number.isSafeInteger(t) || t<0) {
+      setNotice('This frame has no valid source timestamp.');
+      return;
+    }
+    const canvas=document.createElement('canvas');
+    const scale=Math.min(1,768/v.videoWidth,768/v.videoHeight);
+    canvas.width=Math.max(1,Math.round(v.videoWidth*scale));
+    canvas.height=Math.max(1,Math.round(v.videoHeight*scale));
+    try {
+      canvas.getContext('2d').drawImage(v,0,0,canvas.width,canvas.height);
+      const encoded=canvas.toDataURL('image/jpeg',.78);
+      if (!encoded.startsWith('data:image/jpeg;base64,')) throw new Error('JPEG encoding failed');
+      const jpeg=encoded.split(',')[1];
+      if (jpeg.length>700000) throw new Error('Frame encoding exceeds the size limit');
+      setFrames(list=>[...list,{id:crypto.randomUUID?.()??String(Date.now()),t,jpeg}].slice(0,3));
+      setTab('coach');
+      setNotice('Frame selected. Run the prompt to send it to the chosen provider.');
+    } catch (error) {
+      setNotice(error.name==='SecurityError'?'This media host restricts frame capture. Attach an authorized local copy.':error.message);
+    }
   }
 
   function switchTab(next) {
@@ -455,7 +486,7 @@ function Studio() {
           <button className="primary" onClick={finishDrawing}>Use drawing</button></div>}
         <div className="stages">
           <section className="card stage"><div className="panel-title"><h2>Source video</h2>
-            <time>{format(time,true)}</time></div>
+            <time>{format(time,true)}</time><button type="button" disabled={!source||frames.length>=3} onClick={captureCoachFrame}>Capture for LLM</button></div>
             <div className="screen">
               {source?<video ref={video} src={source} preload="metadata" playsInline muted={muted}
                 onLoadedMetadata={videoReady} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
@@ -468,7 +499,7 @@ function Studio() {
             <div className="panel-foot"><label><input type="checkbox" checked={layers.video}
               onChange={e=>setLayers({...layers,video:e.target.checked})}/> Draw on video</label>
               {<label>Source offset (s)<input type="number" step=".001" value={offset/1000}
-                onChange={e=>{const n=Number(e.target.value)*1000;setOffset(n);if(video.current)postTime(n+video.current.currentTime*1000,true);}}/></label>}</div>
+                onChange={e=>{const n=Number(e.target.value)*1000;setOffset(n);setFrames([]);if(video.current)postTime(n+video.current.currentTime*1000,true);}}/></label>}</div>
           </section>
           <section className="card stage"><div className="panel-title"><h2>Top-down radar</h2>
             <span className="muted">{phase?.label??'Pitch view'}</span></div>
@@ -550,6 +581,7 @@ function Studio() {
       {tab==='report'&&data&&<Report data={data} onIdentity={updateShirt}/>}
       {tab==='report'&&!data&&<section className="card pad">Open an analyzed recording to view player metrics.</section>}
       <Coach data={data} segment={segment} description={description} hidden={tab!=='coach'}
+        frames={frames} onRemoveFrame={id=>setFrames(items=>items.filter(frame=>frame.id!==id))}
         available={Boolean(detector)} onSeek={timestamp=>{seekNext.current=timestamp;postTime(timestamp,true);setTab('review');}}/>
     </main>
   </>;
