@@ -211,6 +211,13 @@ class JobService:
             job.transition(JobState.RUNNING, "Running", 0)
             return self._save(job)
 
+    def attach_source(self, identifier: str, updates: dict, attempt: int | None = None) -> Job:
+        with self.lock:
+            job = self._current(self.get(identifier), attempt)
+            job.source.update(dict(updates))
+            job.updated_at = time.time()
+            return self._save(job)
+
     def update(self, identifier: str, progress: float, message: str,
                attempt: int | None = None) -> Job:
         with self.lock:

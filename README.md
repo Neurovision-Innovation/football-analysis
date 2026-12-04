@@ -24,19 +24,27 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn backend.server:app --host 127.0.0.1 --port 8000
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. This is a local single-user app with neither remote access nor multi-tenant authentication. Jobs, resumable upload sessions and uploaded originals are saved in `data/`; `FOOTBALL_DATA` overrides that location. On restart, queued work is resubmitted; a job that was running is marked interrupted and can be retried. The Source panel exposes cancel and retry controls, and terminal jobs can be deleted. Retention cleanup defaults to seven days. The default local upload cap is 20 GiB and large local files upload in resumable chunks. Analysis uploads a copy. Review-only playback uses a local browser object URL.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. The Windows start shortcut uses port `8010` to avoid an existing local service; the manual command above uses `8000`. Jobs, resumable upload sessions and uploaded originals are saved in `data/`; `FOOTBALL_DATA` overrides that location. On restart, queued work is resubmitted; a job that was running is marked interrupted and can be retried. The Source panel exposes cancel and retry controls, and terminal jobs can be deleted. Retention cleanup defaults to seven days. The default local upload cap is 20 GiB and large local files upload in resumable chunks. Analysis uploads a copy. Review-only playback uses a local browser object URL.
+
+### Authentication
+
+The default local build has no login. To protect a shared or LAN instance, set both `FOOTBALL_AUTH_USER` and `FOOTBALL_AUTH_PASSWORD` (at least eight characters) before starting the server. The app then requires HTTP Basic authentication for the page and API; only `GET /api/health` remains public for local monitoring. Half-configured credentials fail at startup. Basic auth over plain HTTP is only suitable for a trusted loopback/LAN path: put the app behind HTTPS (a reverse proxy is fine) before exposing it beyond the local machine. This is single-user authentication, not multi-tenant accounts or role separation.
 
 ## Review and edit
 
 1. In **Source**, choose a recording or paste a source URL. **New video** opens a local recording and starts an empty timeline. For existing annotations, choose **Import JSON**, then **Attach source**. You can also import JSON after opening a new recording. Use the source offset control for a trimmed matching file. Annotations in image coordinates depend on the same framing as the analyzed recording.
 2. Select a sequence or a timed annotation. Overlays are evaluated at the browser's presented video time. Timeline intervals are source milliseconds and end-exclusive. The player also reads the earlier `neurovision.football-overlay` JSON as a demo-compatible import.
 3. Select **Add annotation**, choose a type and time range, and draw a line, polygon, ball point or tag. **Draw on video** records source pixels. **Draw on pitch** records field coordinates. Where a frame has supported calibration, the player projects geometry into the opposite pane. Otherwise draw once per required pane. Use the same ordered vertices for successive formation or zone keyframes to animate their shape. The player supports actor-bound endpoints loaded from JSON.
-4. Save the cue, choose **Export JSON**, and keep it beside its source MP4. Export before reload or generating a replacement timeline. This build holds on-screen edits in memory until export.
+4. Save the cue, choose **Export JSON**, and keep it beside its source MP4. Export before reload or generating a replacement timeline. This build holds on-screen edits in memory until export. **Export WebVTT** and **Export SRT** create timestamped text sidecars with the cue label, kind, id and coaching note; they do not burn pixels into the source video.
 5. The **Player report** shows track coverage, measured distance and observed peak speed when available, and a sampled position heatmap. Correct a known shirt number here. Print from this view to save a PDF.
+
+### Segmented HLS playback
+
+After a server-side analysis, select **HLS playback** in Review. The server uses FFmpeg to copy the source streams into a VOD playlist and MPEG-TS segments under the job directory; it does not re-encode or create a second full-length video. The player uses the same source timestamps, so annotations and the radar stay synchronized. The first request generates the segments, which can take time for a long recording. HLS requires `ffmpeg` on `PATH` or `FOOTBALL_FFMPEG`; the health response reports `"hls": true|false`. If FFmpeg is unavailable the button returns an explicit error instead of a silent fallback.
 
 ## Source URLs
 
-- **Veo match page:** paste the match URL to associate it with the workspace, then open the match in Veo. Attach the authorized Follow Cam MP4 export for analysis and drawings.
+- **Veo match page:** paste an `https://app.veo.co/matches/...` URL. **Generate timeline** asks the local server to resolve the match, download the follow-cam MP4 from Veo's signed CDN URL, and run analysis. The match must be one your Veo account or share link can access. A private match that requires a browser session cannot be fetched server-side; use a public/share link, or attach the authorized Follow Cam export. The downloaded recording is retained under the job directory and is served back to the local player. The application does not bypass Veo access controls.
 - **YouTube:** paste a video, Shorts, or youtu.be URL to preview it in the official embedded player, subject to the video's embedding settings. Attach a copy you are authorized to use for frame analysis. The workspace does not download the YouTube stream.
 - **Direct video URL:** open an HTTP(S) link whose path ends in MP4, M4V, MOV, WebM or MKV for browser playback. **Generate timeline** reads a direct URL only when the host permits cross-origin downloads. Direct URL downloads are limited to 512 MB; for larger footage or a host that blocks downloads, attach a local copy. Browser codec support still applies.
 - **Local file:** attach an authorized download or original recording. Local uploads are resumable and can exceed the direct-URL limit. Source descriptions and links can accompany exported timelines. Signed query strings from direct video URLs are omitted.
@@ -71,7 +79,22 @@ Reproduce the launcher checks with `python tools/test_vision_launcher.py` and Po
 
 Open a local recording and choose **Analyze**. With the default HOG worker, the app generates low-cost people candidates. It may miss distant players or mistake other people for players. For YOLO, install a compatible Ultralytics/PyTorch setup in the same environment and set `FOOTBALL_YOLO_MODEL` to an authorized local model file before starting the server. Accepted class labels include `person`, `player`, `goalkeeper`, `referee`, `ball` and `sports ball`. Check the model, weights and data permissions separately. For browser playback, use a browser-supported MP4 or WebM. PyAV may decode formats that the browser cannot play. Keep clean proxies and their alignment explicit.
 
-Set team names, kit colors and the pitch size per match. Team color classification is an opt-in heuristic. For a fixed wide shot with all four corners visible, pause at the start of the intended interval and use **Mark fixed-camera corners**. Mark the corners in displayed order around the pitch. Specify the valid interval, then generate the timeline. Check the resulting world positions before using estimates in coaching. Without valid calibration the app keeps image tracks and suppresses metric speed and radar coordinates. Ball detector output is image-space only. To place an observed ball on the radar, add a ball cue on the pitch with its own time window or enter a reviewed `frames[].ball.pitch` in JSON. The app does not project an airborne image observation onto the pitch automatically.
+Set team names, kit colors and the pitch size per match. Choosing a kit color enables the team-color heuristic automatically; it remains an opt-in, reviewable classification. For a fixed wide shot with all four corners visible, pause at the start of the intended interval and use **Mark fixed-camera corners**. Mark the corners in displayed order around the pitch. Specify the valid interval, then generate the timeline. Check the resulting world positions before using estimates in coaching. Without valid calibration the app keeps image tracks and suppresses metric speed and radar coordinates. Ball detector output is image-space only. To place an observed ball on the radar, add a ball cue on the pitch with its own time window or enter a reviewed `frames[].ball.pitch` in JSON. The app does not project an airborne image observation onto the pitch automatically.
+
+### CUDA / YOLO analysis
+
+The default worker is OpenCV HOG on the CPU. To use an NVIDIA GPU, install the optional runtime and point the server at an authorized local weight file:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install -r requirements-gpu.txt
+$env:FOOTBALL_YOLO_MODEL = 'D:\models\yolo11s.pt'
+$env:FOOTBALL_YOLO_DEVICE = 'cuda:0'   # or 'auto'
+$env:FOOTBALL_YOLO_IMGSZ = '960'       # lower to 640 if VRAM is tight
+.\.venv\Scripts\python.exe -m uvicorn backend.server:app --host 127.0.0.1 --port 8000
+```
+
+The health endpoint reports the active model and device. `FOOTBALL_YOLO_DEVICE=cuda:0` fails loudly when analysis starts if CUDA is unavailable; it never silently falls back and claims GPU execution. On a 6 GB card, close other GPU applications or use a smaller model such as `yolo11n.pt`/`yolo11s.pt` and a lower `FOOTBALL_YOLO_IMGSZ`. The Windows start wrapper automatically uses `data/models/yolo11n.pt` when present and defaults the device to `auto`. Model weights are not committed to this repository. The per-frame YOLO path has been exercised on the synthetic fixture; full-match throughput, multi-match accuracy and tracking quality still require validation on the target footage. Frame-by-frame inference is not a substitute for a batched production pipeline.
 
 CLI equivalent:
 
@@ -83,7 +106,7 @@ Optional `--options settings.json` accepts `title`, `offset` (ms), `sampleHz`, `
 
 ## Current implementation boundary
 
-The synchronized player, manual tactical editor, keyframe motion, JSON import/export, player reports and local CPU analysis workflow are implemented. Persistent jobs, resumable local uploads, cancellation/retry, retention cleanup, sampled source identity, request/storage limits, provider egress checks and an append-only audit log are implemented. The application does not yet deliver validated automatic calibration on moving Veo Follow Cam, automatic tactical judgment and event classification, reliable jersey re-identification, or automatically reconstructed 3D ball travel. The optional YOLO adapter requires separate weights and field validation. Multi-match accuracy, full-match scale, browser automation coverage and production deployment have not been verified. This is a runnable local build, with the supplied sample used only for regression.
+The synchronized player, manual tactical editor, keyframe motion, JSON import/export, WebVTT/SRT sidecar export, on-demand segmented HLS playback, player reports, optional Basic authentication, local CPU analysis workflow, CUDA/YOLO adapter and server-side Veo follow-cam download workflow are implemented. Persistent jobs, resumable local uploads, cancellation/retry, retention cleanup, sampled source identity, request/storage limits, provider egress checks and an append-only audit log are implemented. The application does not yet deliver validated automatic calibration on moving Veo Follow Cam, automatic tactical judgment and event classification, reliable jersey re-identification, or automatically reconstructed 3D ball travel. The optional YOLO adapter requires separate weights and field validation. Private Veo matches that require a browser login are not fetched; use a public/share link or an authorized export. Multi-match accuracy, full-match scale, GPU throughput, browser automation coverage and multi-tenant deployment have not been verified. This is a runnable local build, with the supplied sample used only for regression.
 
 ## Build and checks
 

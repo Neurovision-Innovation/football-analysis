@@ -6,6 +6,9 @@ same factory with a temporary workspace.
 """
 from contextlib import asynccontextmanager
 from pathlib import Path
+import base64
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -19,7 +22,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .analysis import analyze
+from . import hls, veo
+from .analysis import analyze, detector_label
 from .config import Settings
 from .jobs import FileJobRepository, JobService, JobState, TERMINAL
 from .llm import Provider, ProviderError, ReportRequest, list_models, write_report
@@ -40,6 +44,11 @@ class UploadBegin(BaseModel):
 
 
 class UploadComplete(BaseModel):
+    options: dict = Field(default_factory=dict)
+
+
+class VeoJob(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
     options: dict = Field(default_factory=dict)
 
 
@@ -81,17 +90,40 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     worker = AnalysisWorker(service, analyzer)
     submission = Lock()
 
+    def prepare_veo(job, report, should_cancel):
+        target = repository.path(job.id) / "source.mp4"
+        result = veo.download(
+            job.source["url"], target, limit=settings.upload_limit,
+            report=lambda progress, message: report(progress * 0.15, message),
+            should_cancel=should_cancel)
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return {
+            "path": str(target),
+            "size": result["size"],
+            "sha256": digest,
+            "fingerprint": sampled_fingerprint(target),
+            "veo": {"id": result["id"], "title": result["title"],
+                    "duration": result["duration"]},
+        }
+
+    def submit_existing(job):
+        path = job.source.get("path")
+        if path and Path(path).is_file():
+            worker.submit(job.id, Path(path))
+        elif job.source.get("kind") == "veo":
+            worker.submit(job.id, None, prepare=prepare_veo)
+        else:
+            service.fail(job.id, "The source file is missing after a server restart.",
+                         attempt=job.attempts)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         service.recover()
         uploads.recover()
         uploads.cleanup(settings.retention_hours * 3600)
         for job in service.queued():
-            path = job.source.get("path")
-            if path and Path(path).is_file():
-                worker.submit(job.id, Path(path))
-            else:
-                service.fail(job.id, "The source file is missing after a server restart.")
+            submit_existing(job)
         yield
         worker.shutdown(wait=False)
 
@@ -125,6 +157,25 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
         return path
 
     @app.middleware("http")
+    async def require_basic_auth(request: Request, call_next):
+        if not settings.auth_user or request.url.path == "/api/health":
+            return await call_next(request)
+        header = request.headers.get("authorization", "")
+        scheme, _, encoded = header.partition(" ")
+        if scheme.lower() == "basic" and encoded:
+            try:
+                decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                decoded = ""
+            user, separator, password = decoded.partition(":")
+            if (separator and hmac.compare_digest(user, settings.auth_user)
+                    and hmac.compare_digest(password, settings.auth_password)):
+                return await call_next(request)
+        return JSONResponse(
+            {"detail": "Authentication required."}, status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Neurovision Football Studio", charset="UTF-8"'})
+
+    @app.middleware("http")
     async def restrict_browser_writes(request: Request, call_next):
         origin = request.headers.get("origin")
         if (request.method in {"POST", "PUT", "DELETE"} and request.url.path.startswith("/api/")
@@ -156,7 +207,8 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     def health():
         return {
             "ok": True,
-            "detector": "YOLO" if os.environ.get("FOOTBALL_YOLO_MODEL") else "HOG",
+            "detector": detector_label(),
+            "hls": hls.available(),
             "storage": {"used": directory_size(settings.data_dir),
                         "limit": settings.storage_bytes},
             "limits": {"upload": settings.upload_limit, "api": settings.api_limit,
@@ -167,6 +219,29 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     @app.get("/api/jobs")
     def jobs():
         return {"jobs": [job.status() for job in repository.list()]}
+
+    @app.post("/api/jobs/veo", status_code=202)
+    def submit_veo(payload: VeoJob):
+        try:
+            identifier = veo.match_id(payload.url)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            config = validate_options(payload.options)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        with submission:
+            if service.pending() >= settings.max_pending:
+                raise HTTPException(429, "Wait for a running analysis to finish.")
+            config["title"] = str(config.get("title") or f"Veo {identifier}")[:140]
+            job = service.create({
+                "kind": "veo",
+                "url": f"https://app.veo.co/matches/{identifier}/",
+                "path": "",
+            }, config)
+            worker.submit(job.id, None, prepare=prepare_veo)
+            audit.record("job.submit", job=job.id, source="veo", match=identifier)
+            return {"id": job.id}
 
     @app.post("/api/jobs", status_code=202)
     def submit(file: UploadFile = File(...), options: str = Form("{}")):
@@ -213,6 +288,30 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
                 repository.delete(job.id)
                 raise
 
+    @app.get("/api/jobs/{identifier}/source")
+    def source(identifier: str):
+        job = job_or_404(identifier)
+        return FileResponse(source_path(job))
+
+    @app.get("/api/jobs/{identifier}/hls/{asset}")
+    def hls_asset(identifier: str, asset: str):
+        job = job_or_404(identifier)
+        source_file = source_path(job)
+        target = repository.path(job.id) / "hls"
+        if asset == "index.m3u8":
+            try:
+                playlist = hls.ensure_playlist(source_file, target,
+                                                segment_seconds=hls.segment_seconds())
+            except hls.HlsError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            return FileResponse(playlist, media_type="application/vnd.apple.mpegurl")
+        if not re.fullmatch(r"segment-\d{5}\.ts", asset):
+            raise HTTPException(404, "HLS segment not found.")
+        segment = target / asset
+        if not segment.is_file():
+            raise HTTPException(404, "HLS segment not found.")
+        return FileResponse(segment, media_type="video/mp2t")
+
     @app.get("/api/jobs/{identifier}")
     def status(identifier: str):
         return job_or_404(identifier).status()
@@ -243,13 +342,14 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
             raise HTTPException(404) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        try:
-            path = source_path(job)
-        except HTTPException:
-            service.fail(job.id, "The stored source file is missing. Upload it again.",
-                         attempt=job.attempts)
-            raise
-        worker.submit(job.id, path)
+        if job.source.get("kind") != "veo":
+            try:
+                source_path(job)
+            except HTTPException:
+                service.fail(job.id, "The stored source file is missing. Upload it again.",
+                             attempt=job.attempts)
+                raise
+        submit_existing(job)
         audit.record("job.retry", job=identifier, attempt=job.attempts)
         return job.status()
 

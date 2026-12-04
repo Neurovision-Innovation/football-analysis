@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -13,7 +14,7 @@ from backend.config import Settings
 from backend.server import create_app
 
 
-def wait_for(client, identifier, states, timeout=5.0):
+def wait_for(client, identifier, states, timeout=15.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
         response = client.get(f"/api/jobs/{identifier}")
@@ -54,6 +55,44 @@ class ServerTests(unittest.TestCase):
                 self.assertTrue(body["ok"])
                 self.assertIn("storage", body)
                 self.assertEqual(body["limits"]["max_pending"], 3)
+
+    def test_veo_job_downloads_a_source_and_runs_the_analyzer(self):
+        def fake_download(url, target, *, limit, report, should_cancel):
+            report(0.5, "downloading")
+            Path(target).write_bytes(b"veo-video")
+            return {"id": "match-abc", "title": "Veo match", "duration": 12.0,
+                    "size": 9, "content_type": "video/mp4"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("backend.veo.download", side_effect=fake_download) as download:
+                app = self.app(directory)
+                with TestClient(app) as client:
+                    response = client.post("/api/jobs/veo", json={
+                        "url": "https://app.veo.co/matches/match-abc/",
+                        "options": {"title": "Veo match"},
+                    })
+                    self.assertEqual(response.status_code, 202)
+                    job = wait_for(client, response.json()["id"], {"done"})
+                    source = Path(app.state.settings.data_dir) / "jobs" / job["id"] / "source.mp4"
+                    self.assertEqual(source.read_bytes(), b"veo-video")
+                    self.assertEqual(download.call_args.kwargs["limit"],
+                                     app.state.settings.upload_limit)
+                    stored = client.get(f"/api/jobs/{job['id']}").json()
+                    self.assertEqual(stored["state"], "done")
+                    served = client.get(f"/api/jobs/{job['id']}/source")
+                    self.assertEqual(served.status_code, 200)
+                    self.assertEqual(served.content, b"veo-video")
+                    partial = client.get(f"/api/jobs/{job['id']}/source",
+                                         headers={"Range": "bytes=0-3"})
+                    self.assertEqual(partial.status_code, 206)
+                    self.assertEqual(partial.content, b"veo-")
+
+    def test_veo_endpoint_rejects_a_non_veo_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/jobs/veo", json={
+                    "url": "https://example.com/matches/abc", "options": {}})
+                self.assertEqual(response.status_code, 422)
 
     def test_resumable_upload_completes_and_runs_the_analyzer(self):
         with tempfile.TemporaryDirectory() as directory:

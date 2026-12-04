@@ -1,0 +1,11 @@
+# Optional CUDA/YOLO runtime for the local analysis worker.
+#
+# Install CUDA-enabled PyTorch first so pip does not select a CPU wheel:
+#   .venv\Scripts\python.exe -m pip install torch torchvision ^
+#       --index-url https://download.pytorch.org/whl/cu128
+#   .venv\Scripts\python.exe -m pip install -r requirements-gpu.txt
+#
+# Then point FOOTBALL_YOLO_MODEL at an authorized local weight file. The
+# application never downloads or commits model weights.
+-r requirements.txt
+ultralytics>=8.3,<9

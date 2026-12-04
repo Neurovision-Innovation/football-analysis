@@ -39,6 +39,8 @@ class Settings:
     max_pending: int = 3
     retention_hours: int = 24 * 7
     provider_hosts: frozenset[str] = field(default_factory=frozenset)
+    auth_user: str = ""
+    auth_password: str = ""
 
     def __post_init__(self):
         for name in ("upload_limit", "api_limit", "storage_bytes", "chunk_limit",
@@ -47,6 +49,10 @@ class Settings:
                 raise ValueError(f"{name} must be a positive integer.")
         if self.chunk_limit > self.upload_limit:
             raise ValueError("The chunk limit cannot exceed the upload limit.")
+        if bool(self.auth_user) != bool(self.auth_password):
+            raise ValueError("Set both FOOTBALL_AUTH_USER and FOOTBALL_AUTH_PASSWORD, or neither.")
+        if self.auth_password and len(self.auth_password) < 8:
+            raise ValueError("FOOTBALL_AUTH_PASSWORD must contain at least 8 characters.")
 
     @classmethod
     def from_env(cls, root: Path | None = None, env: Mapping[str, str] | None = None) -> "Settings":
@@ -70,4 +76,6 @@ class Settings:
             max_pending=_positive(values, "FOOTBALL_MAX_PENDING", 3),
             retention_hours=_positive(values, "FOOTBALL_RETENTION_HOURS", 24 * 7),
             provider_hosts=hosts,
+            auth_user=values.get("FOOTBALL_AUTH_USER", "").strip(),
+            auth_password=values.get("FOOTBALL_AUTH_PASSWORD", ""),
         )

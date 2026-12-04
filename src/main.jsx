@@ -1,10 +1,12 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import Hls from 'hls.js';
 import {activeCues,emptyTimeline,importTimeline,KINDS,mediaTime,sourceTime,validate} from './timeline';
 import {canvasPoint,paint,paintHeat} from './draw';
 import Coach from './Coach';
 import {sampleFingerprint,sourceMatch} from './identity';
 import {downloadSource,parseSource,provenance} from './sources';
+import {cuesToSrt,cuesToVtt,downloadText} from './export';
 import {uploadFile} from './uploads';
 import './style.css';
 
@@ -21,12 +23,21 @@ function format(ms, precise=false) {
   return minutes+':'+sec+(precise?'.'+String(Math.floor(value%1*10)):'');
 }
 
+function safeTitle(data) {
+  return String(data?.title||'football-studio').replace(/[^\p{L}\p{N}]+/gu,'-').slice(0,70);
+}
+
 function exportJson(data) {
   const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
   const url=URL.createObjectURL(blob);
   const a=document.createElement('a');a.href=url;
-  a.download=data.title.replace(/[^\p{L}\p{N}]+/gu,'-').slice(0,70)+'.timeline.json';
+  a.download=safeTitle(data)+'.timeline.json';
   a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+
+function exportSidecar(data,format) {
+  const text=format==='vtt'?cuesToVtt(data):cuesToSrt(data);
+  downloadText(safeTitle(data)+'.'+format,text);
 }
 
 function stats(data,id) {
@@ -100,6 +111,7 @@ function Studio() {
   const [rate,setRate]=useState(1), [muted,setMuted]=useState(false), [time,setTime]=useState(0);
   const [notice,setNotice]=useState(''), [job,setJob]=useState(''), [busy,setBusy]=useState(false);
   const [jobId,setJobId]=useState(''), [retryable,setRetryable]=useState(false);
+  const [hlsUrl,setHlsUrl]=useState(null);
   const [tab,setTab]=useState('source'), [setup,setSetup]=useState(initialSetup);
   const [link,setLink]=useState(''), [inputSource,setInputSource]=useState(null), [mediaUrl,setMediaUrl]=useState(null), [description,setDescription]=useState('');
   const [calibration,setCalibration]=useState(null), [drawing,setDrawing]=useState(null);
@@ -108,6 +120,7 @@ function Studio() {
   const [frames,setFrames]=useState([]);
   const [identity,setIdentity]=useState(null), [identityOverride,setIdentityOverride]=useState(false);
   const video=useRef(), videoCanvas=useRef(), radar=useRef(), overlayInput=useRef(), mediaInput=useRef();
+  const hlsRef=useRef(null);
   const seekNext=useRef(null), frameTime=useRef(null), mediaRequest=useRef(0), polling=useRef(0), lastUpdate=useRef(0);
   const activeJob=useRef(''), uploadAbort=useRef(null);
   const newFile=useRef(null);
@@ -116,7 +129,7 @@ function Studio() {
   const phase=segment?activeCues(segment,time).filter(c=>c.kind==='phase').at(-1):null;
   const directSource=mediaUrl??(inputSource?.kind==='direct'?inputSource:null);
   const source=media??directSource?.url;
-  const canAnalyze=Boolean(file||directSource);
+  const canAnalyze=Boolean(file||directSource||inputSource?.kind==='veo');
   const selected=cues.find(c=>c.id===selection);
   const identityBlocked=identity?.state==='mismatch'&&!identityOverride;
   const renderState=useRef();
@@ -206,6 +219,36 @@ function Studio() {
     return ()=>{stopped=true;if(useVideo)v.cancelVideoFrameCallback(handle);else cancelAnimationFrame(handle);};
   },[source,segment?.id,tab,rate]);
 
+  useEffect(()=>{
+    const element=video.current;
+    if(!element||!hlsUrl)return;
+    if(hlsRef.current){hlsRef.current.destroy();hlsRef.current=null;}
+    if(element.canPlayType('application/vnd.apple.mpegurl')) {
+      element.src=hlsUrl;element.load();
+      setNotice('HLS playback loaded natively.');
+      return ()=>{element.removeAttribute('src');element.load();};
+    }
+    if(!Hls.isSupported()) {
+      setNotice('This browser does not support HLS playback.');
+      return;
+    }
+    const client=new Hls({enableWorker:true});
+    hlsRef.current=client;
+    client.loadSource(hlsUrl);
+    client.attachMedia(element);
+    client.on(Hls.Events.MANIFEST_PARSED,()=>{
+      setNotice('HLS segments ready. Playback uses the source timing.');
+      element.play().catch(()=>{});
+    });
+    client.on(Hls.Events.ERROR,(_event,data)=>{
+      if(data.fatal)setNotice('HLS playback failed: '+(data.details??'segment error'));
+    });
+    return ()=>{
+      client.destroy();
+      if(hlsRef.current===client)hlsRef.current=null;
+    };
+  },[hlsUrl]);
+
   function videoReady() {
     const v=video.current;
     if(newFile.current&&v.duration>0) {
@@ -229,7 +272,7 @@ function Studio() {
   function openMedia(f,attach=false) {
     if(!f)return;
     const token=++mediaRequest.current;++polling.current;setFrames([]);
-    setBusy(false);setJob('');setIdentity(null);setIdentityOverride(false);
+    setBusy(false);setJob('');setIdentity(null);setIdentityOverride(false);setHlsUrl(null);
     setFile(f);setMedia(URL.createObjectURL(f));setMediaUrl(null);
     setOffset(attach?(data?.source.offset??0):0);setCalibration(null);
     if(!attach || !data)setData(emptyTimeline(f.name,[16,9],1));
@@ -246,7 +289,7 @@ function Studio() {
     try {
       const loaded=importTimeline(JSON.parse(await f.text()));
       const token=++mediaRequest.current;++polling.current;setFrames([]);
-      setBusy(false);setJob('');setData(loaded);setIdentity(null);setIdentityOverride(false);
+      setBusy(false);setJob('');setData(loaded);setIdentity(null);setIdentityOverride(false);setHlsUrl(null);
       if(file)checkIdentity(file,loaded,token);
       setDescription(loaded.source.provenance?.description??description);
       setOffset(loaded.source.offset??0);setCalibration(null);setEditor(null);setDrawing(null);
@@ -338,9 +381,12 @@ function Studio() {
     updateCues(cues.filter(c=>c.id!==selection));setEditor(null);setSelection(null);setDrawing(null);
   }
 
-  async function applyAnalysis(generated) {
+  async function applyAnalysis(generated, identifier) {
     generated.source.provenance=provenance(inputSource,description);
-    setData(generated);setSegment(generated.segments[0].id);
+    setData(generated);setSegment(generated.segments[0].id);setHlsUrl(null);
+    if(inputSource?.kind==='veo'&&identifier) {
+      setMediaUrl({kind:'direct',url:'/api/jobs/'+identifier+'/source',name:generated.title??'Veo match'});
+    }
     setSelection(null);setEditor(null);setDrawing(null);setTab('review');
     seekNext.current=generated.segments[0].start;setNotice(generated.coverage);
   }
@@ -361,7 +407,7 @@ function Studio() {
         if(!timeline.ok)throw new Error('Could not read the generated timeline.');
         const generated=importTimeline(await timeline.json());
         if(token!==polling.current)return;
-        await applyAnalysis(generated);
+        await applyAnalysis(generated, identifier);
         return;
       }
       await new Promise(resolve=>setTimeout(resolve,700));
@@ -379,14 +425,30 @@ function Studio() {
     if(calibration) config.calibration={mode:'fixed',image:calibration,start:Number(setup.calStart)*1000,end:Number(setup.calEnd)*1000};
     const controller=new AbortController();uploadAbort.current=controller;
     try {
-      const recording=file??await downloadSource(directSource);
-      if(token!==polling.current)return;
-      const submitted=await uploadFile(recording,{options:config,signal:controller.signal,onProgress:progress=>{
-        if(token===polling.current)setJob('Uploading source… '+Math.round(progress*100)+'%');
-      }});
-      if(token!==polling.current){
-        try { await fetch('/api/jobs/'+submitted.id+'/cancel',{method:'POST'}); } catch {}
-        return;
+      let submitted;
+      if(inputSource?.kind==='veo') {
+        setJob('Requesting the Veo recording…');
+        const response=await fetch('/api/jobs/veo',{method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({url:inputSource.url,options:config})});
+        const body=await response.json();
+        if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:'Could not start the Veo analysis.');
+        submitted=body;
+        if(token!==polling.current){
+          try { await fetch('/api/jobs/'+submitted.id+'/cancel',{method:'POST'}); } catch {}
+          return;
+        }
+        setJob('Veo recording queued for download…');
+      } else {
+        const recording=file??await downloadSource(directSource);
+        if(token!==polling.current)return;
+        submitted=await uploadFile(recording,{options:config,signal:controller.signal,onProgress:progress=>{
+          if(token===polling.current)setJob('Uploading source… '+Math.round(progress*100)+'%');
+        }});
+        if(token!==polling.current){
+          try { await fetch('/api/jobs/'+submitted.id+'/cancel',{method:'POST'}); } catch {}
+          return;
+        }
       }
       activeJob.current=submitted.id;setJobId(submitted.id);
       await pollAnalysis(submitted.id);
@@ -429,7 +491,7 @@ function Studio() {
       const next=parseSource(link);
       if(attachMedia && next.kind!=='direct')throw new Error('To attach media to a hosted match, supply a direct video file URL.');
       ++mediaRequest.current;++polling.current;setFrames([]);
-      video.current?.pause();
+      video.current?.pause();setHlsUrl(null);
       if(attachMedia)setMediaUrl(next);else {setInputSource(next);setMediaUrl(null);}
       setMedia(null);setFile(null);setBusy(false);setJob('');setIdentity(null);setIdentityOverride(false);
       setCalibration(null);setDrawing(null);setEditor(null);setSelection(null);setOffset(0);setPlaying(false);
@@ -438,8 +500,9 @@ function Studio() {
         newFile.current={attach:false,name:next.name};
         seekNext.current=0;setTab('review');setNotice('Direct recording selected.');
       } else {
-        setData(null);setSegment(null);newFile.current=null;seekNext.current=null;setTab('source');
-        setNotice(next.kind==='veo'?'Veo match linked. Open it in Veo or attach the authorized Follow Cam export.':
+        setData(null);setSegment(null);newFile.current=null;seekNext.current=null;
+        setTab(next.kind==='veo'?'analysis':'source');
+        setNotice(next.kind==='veo'?'Veo match linked. Set the team colors and generate the timeline; the server downloads the follow-cam recording.':
           'YouTube source linked. Use the embedded player to review, or attach authorized footage for frame analysis.');
       }
     } catch(e) {setNotice(e.message);}
@@ -509,6 +572,8 @@ function Studio() {
         <button onClick={()=>{setAttach(true);mediaInput.current.click();}}>Attach source</button>
         <button onClick={()=>overlayInput.current.click()}>Import JSON</button>
         <button className="primary" disabled={!data} onClick={()=>exportJson({...data,source:{...data.source,offset,provenance:provenance(inputSource,description)??data.source.provenance}})}>Export JSON</button>
+        <button disabled={!data} onClick={()=>{try{exportSidecar(data,'vtt');setNotice('WebVTT annotations exported.');}catch(error){setNotice(error.message);}}}>Export WebVTT</button>
+        <button disabled={!data} onClick={()=>{try{exportSidecar(data,'srt');setNotice('SRT annotations exported.');}catch(error){setNotice(error.message);}}}>Export SRT</button>
         <input ref={mediaInput} type="file" accept="video/*,.mkv,.mov" aria-label="Video file" hidden
           onChange={e=>{openMedia(e.target.files[0],attach);e.target.value='';}}/>
         <input ref={overlayInput} type="file" accept=".json,application/json" aria-label="Annotation JSON" hidden
@@ -559,7 +624,7 @@ function Studio() {
           <section className="card stage"><div className="panel-title"><h2>Source video</h2>
             <time>{format(time,true)}</time><button type="button" disabled={!source||frames.length>=3||identityBlocked} onClick={captureCoachFrame}>Capture for LLM</button></div>
             <div className="screen">
-              {source?<video ref={video} src={source} preload="metadata" playsInline muted={muted}
+              {source?<video ref={video} src={hlsUrl?undefined:source} preload="metadata" playsInline muted={muted}
                 onLoadedMetadata={videoReady} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
                 onSeeked={()=>{if(video.current)postTime(sourceTime(segment,video.current.currentTime,false,offset),true);}}
                 onError={()=>setNotice('The browser could not play this format. Attach a clean H.264 MP4 copy with matching timing.')}/>
@@ -570,7 +635,10 @@ function Studio() {
             <div className="panel-foot"><label><input type="checkbox" checked={layers.video}
               onChange={e=>setLayers({...layers,video:e.target.checked})}/> Draw on video</label>
               {<label>Source offset (s)<input type="number" step=".001" value={offset/1000}
-                onChange={e=>{const n=Number(e.target.value)*1000;setOffset(n);setFrames([]);if(video.current)postTime(n+video.current.currentTime*1000,true);}}/></label>}</div>
+                onChange={e=>{const n=Number(e.target.value)*1000;setOffset(n);setFrames([]);if(video.current)postTime(n+video.current.currentTime*1000,true);}}/></label>}
+              {hlsUrl?<button type="button" onClick={()=>{setHlsUrl(null);setNotice('Using the original source file.');}}>Use source file</button>:
+                <button type="button" disabled={!jobId} title={jobId?'Generate timestamped HLS segments from the analyzed job':'Analyze a recording first'}
+                  onClick={()=>{setHlsUrl('/api/jobs/'+jobId+'/hls/index.m3u8');setNotice('Generating HLS segments from the source…');}}>HLS playback</button>}</div>
           </section>
           <section className="card stage"><div className="panel-title"><h2>Top-down radar</h2>
             <span className="muted">{phase?.label??'Pitch view'}</span></div>
@@ -632,7 +700,7 @@ function Studio() {
           <div className="two">{[['teamA','Team A'],['teamB','Team B']].map(([key,label])=><label className="field" key={key}>{label}
             <input maxLength="80" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
           <div className="two">{[['colorA','Team A kit'],['colorB','Team B kit']].map(([key,label])=><label className="field" key={key}>{label}
-            <input type="color" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
+            <input type="color" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value,classify:true})}/></label>)}</div>
           <label><input type="checkbox" checked={setup.classify} onChange={e=>setSetup({...setup,classify:e.target.checked})}/> Use kit colors for team candidates</label>
           <div className="two">{[['length','Pitch length (m)'],['width','Pitch width (m)']].map(([key,label])=><label className="field" key={key}>{label}
             <input type="number" min="1" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
@@ -644,7 +712,7 @@ function Studio() {
           {calibration&&<div className="two">{[['calStart','Calibration start (source s)'],['calEnd','Calibration end (source s)']].map(([key,label])=>
             <label key={key} className="field">{label}<input type="number" step=".001" value={setup[key]}
               onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>}
-          <p className="muted">{file?.name??directSource?.name??'Attach the recording to analyze its frames.'} Full-pitch calibration requires four visible corners and a fixed camera.
+          <p className="muted">{file?.name??directSource?.name??(inputSource?.kind==='veo'?'Veo match (downloaded by the server)':'Attach the recording to analyze its frames.')} Full-pitch calibration requires four visible corners and a fixed camera.
             An analysis creates a new timeline, so export current edits before running it.</p>
           <div className="actions">
             <button className="primary" disabled={!canAnalyze||!detector||busy} onClick={analyze}>{busy?'Analyzing…':'Generate timeline'}</button>

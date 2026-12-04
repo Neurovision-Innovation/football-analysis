@@ -23,12 +23,16 @@ class AnalysisWorker:
         self.events: dict[str, Event] = {}
         self.futures = {}
 
-    def submit(self, identifier: str, source: Path):
+    def submit(self, identifier: str, source: Path | None, prepare: Callable | None = None):
+        if source is None and prepare is None:
+            raise ValueError("A job needs a source file or a prepare callback.")
         attempt = self.service.get(identifier).attempts
         event = Event()
         with self.lock:
             self.events[identifier] = event
-        future = self.executor.submit(self._run, identifier, attempt, Path(source), event)
+        future = self.executor.submit(
+            self._run, identifier, attempt, Path(source) if source is not None else None,
+            event, prepare)
         with self.lock:
             self.futures[identifier] = future
         return future
@@ -37,7 +41,8 @@ class AnalysisWorker:
         with self.lock:
             return self.events.get(identifier) is event
 
-    def _run(self, identifier: str, attempt: int, source: Path, event: Event) -> None:
+    def _run(self, identifier: str, attempt: int, source: Path | None, event: Event,
+             prepare: Callable | None) -> None:
         try:
             job = self.service.start(identifier, attempt)
             if event.is_set():
@@ -48,7 +53,26 @@ class AnalysisWorker:
                     raise AnalysisCancelled()
                 self.service.update(identifier, progress, message, attempt)
 
-            result = self.analyzer(source, job.options, report,
+            path = source
+            analysis_report = report
+            if prepare is not None:
+                prepared = prepare(job, report, event.is_set)
+                if isinstance(prepared, dict):
+                    updates = dict(prepared)
+                    if "path" not in updates:
+                        raise ValueError("The prepare callback did not return a source path.")
+                    path = Path(updates["path"])
+                    updates["path"] = str(path)
+                else:
+                    path = Path(prepared)
+                    updates = {"path": str(path)}
+                self.service.attach_source(identifier, updates, attempt)
+                if event.is_set():
+                    raise AnalysisCancelled()
+                analysis_report = lambda progress, message: report(
+                    0.15 + 0.85 * float(progress), message)
+
+            result = self.analyzer(path, job.options, analysis_report,
                                    should_cancel=event.is_set)
             if event.is_set():
                 raise AnalysisCancelled()

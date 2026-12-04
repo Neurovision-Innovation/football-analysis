@@ -19,12 +19,72 @@ def probe_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def resolve_device(requested: str | None = None) -> str:
+    """Resolve ``auto`` to the best available torch device.
+
+    A configured CUDA device fails loudly instead of silently falling back to
+    CPU, so a deployment never claims GPU execution it did not get.
+    """
+    value = str(requested or "auto").strip().lower()
+    if value in {"", "auto"}:
+        try:
+            import torch
+            return "cuda:0" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            return "cpu"
+    if value in {"cuda", "gpu"}:
+        value = "cuda:0"
+    if value.startswith("cuda"):
+        try:
+            import torch
+        except ImportError as exc:
+            raise ValueError("CUDA was requested but PyTorch is not installed.") from exc
+        if not torch.cuda.is_available():
+            raise ValueError("CUDA was requested but no CUDA device is available.")
+    return value
+
+
+def _bounded_int(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer between {low} and {high}.") from exc
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be an integer between {low} and {high}.")
+    return value
+
+
+def detector_label() -> str:
+    """A short, honest health label for the configured detector."""
+    model = os.environ.get("FOOTBALL_YOLO_MODEL")
+    if not model:
+        return "HOG"
+    try:
+        device = resolve_device(os.environ.get("FOOTBALL_YOLO_DEVICE"))
+    except Exception:
+        device = str(os.environ.get("FOOTBALL_YOLO_DEVICE") or "unavailable") + " (unavailable)"
+    return f"YOLO {Path(model).name} {device}"
+
+
 class Detector:
     def __init__(self, path):
         self.model = None
+        self.device = "cpu"
         if path:
             if not Path(path).is_file():
                 raise ValueError("FOOTBALL_YOLO_MODEL must be a readable local weight file.")
+            self.device = resolve_device(os.environ.get("FOOTBALL_YOLO_DEVICE"))
+            self.imgsz = _bounded_int("FOOTBALL_YOLO_IMGSZ", 960, 320, 1920)
+            raw_confidence = os.environ.get("FOOTBALL_YOLO_CONF", ".15")
+            try:
+                self.confidence = float(raw_confidence)
+            except ValueError as exc:
+                raise ValueError("FOOTBALL_YOLO_CONF must be a number between 0 and 1.") from exc
+            if not 0 < self.confidence <= 1:
+                raise ValueError("FOOTBALL_YOLO_CONF must be a number between 0 and 1.")
             from ultralytics import YOLO
             self.model = YOLO(path)
             names = set(self.model.names.values())
@@ -36,7 +96,10 @@ class Detector:
 
     def detect(self, frame):
         if self.model is not None:
-            result = self.model.predict(frame, conf=.15, imgsz=960, max_det=80, verbose=False)[0]
+            result = self.model.predict(
+                frame, conf=self.confidence, imgsz=self.imgsz, max_det=80,
+                device=self.device, half=self.device.startswith("cuda"),
+                verbose=False)[0]
             detections = []
             for box in result.boxes:
                 name = result.names[int(box.cls.item())].lower()

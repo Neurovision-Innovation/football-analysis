@@ -88,6 +88,53 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(failed.state, JobState.ERROR)
             self.assertIn("decoder failed", failed.error)
 
+    def test_prepare_callback_records_the_downloaded_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = service_for(directory)
+            job = service.create({"kind": "veo", "url": "https://app.veo.co/matches/x/"}, {})
+            source = Path(directory) / "source.mp4"
+            seen = {}
+
+            def prepare(pending, report, should_cancel):
+                report(0.5, "downloading")
+                source.write_bytes(b"video")
+                return {"path": str(source), "size": 5}
+
+            def analyzer(path, options, report, should_cancel=None):
+                seen["path"] = path
+                report(0.5, "half")
+                return {"schema": "neurovision.football-timeline", "version": 2}
+
+            worker = AnalysisWorker(service, analyzer)
+            try:
+                worker.submit(job.id, None, prepare=prepare)
+                worker.wait(job.id, timeout=5)
+            finally:
+                worker.shutdown()
+            finished = service.get(job.id)
+            self.assertEqual(finished.state, JobState.DONE)
+            self.assertEqual(seen["path"], source)
+            self.assertEqual(finished.source["path"], str(source))
+            self.assertEqual(finished.source["size"], 5)
+
+    def test_prepare_failure_is_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = service_for(directory)
+            job = service.create({"kind": "veo"}, {})
+
+            def prepare(pending, report, should_cancel):
+                raise RuntimeError("veo refused")
+
+            worker = AnalysisWorker(service, lambda *args, **kwargs: {})
+            try:
+                worker.submit(job.id, None, prepare=prepare)
+                worker.wait(job.id, timeout=5)
+            finally:
+                worker.shutdown()
+            failed = service.get(job.id)
+            self.assertEqual(failed.state, JobState.ERROR)
+            self.assertIn("veo refused", failed.error)
+
     def test_real_analyzer_honours_the_cancellation_hook(self):
         with self.assertRaises(AnalysisCancelled):
             analyze(FIXTURE, {}, lambda *_: None, should_cancel=lambda: True)
