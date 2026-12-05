@@ -1,6 +1,5 @@
 import {activeCues,frameAt,geometryAt,layerAllows,KINDS,point} from './timeline.js';
 
-// Trail history size (positions kept per actor for motion trails)
 const TRAIL_SIZE = 8;
 const BALL_TRAIL_SIZE = 6;
 
@@ -8,8 +7,6 @@ const BALL_TRAIL_SIZE = 6;
 const trailState = new Map();
 // Ball trail state
 const ballTrailState = [];
-// Last render time for smooth interpolation
-let lastRenderTime = 0;
 
 function setup(canvas) {
   const size = canvas.getBoundingClientRect();
@@ -77,14 +74,13 @@ function dot(ctx,x,y,r,fill,stroke,width=2) {
 
 function arrow(ctx,a,b,color) {
   const angle = Math.atan2(b[1]-a[1],b[0]-a[0]);
-  const wing = sign => [b[0] - 11*Math.cos(angle+sign*.45),b[1] - 11*Math.sin(angle+sign*.45)];
+  const wing = sign => [b[0] - 11*Math.cos(angle+sign*.44),b[1] - 11*Math.sin(angle+sign*.44)];
   path(ctx,[b,wing(1),wing(-1)],true);
-  ctx.fillStyle=color;
+  ctx.fillStyle = color;
   ctx.fill();
 }
 
 function speedColor(speed) {
-  // Green (slow) -> Yellow (medium) -> Red (fast)
   if (!Number.isFinite(speed) || speed <= 0) return '#8bd3ff';
   if (speed < 5) return '#4ade80';
   if (speed < 10) return '#fbbf24';
@@ -135,15 +131,12 @@ function pitch(ctx,tx,size,footprint,layers) {
     for (const end of [0,length]) {
       const depth=Math.min(2,length*.05), half=Math.min(3.66,width*.06);
       const [x,y]=tx.project([end ? end-depth : 0,width/2-half]);
-      ctx.strokeRect(x,y,depth*tx.scale,half*2*tx.scale);
+      ctx.strokeRect(x,y,d*tx.scale,h*2*tx.scale);
     }
   }
-  // Center circle
-  if (layers?.lines !== false) {
-    const [cx,cy] = tx.project([length/2,width/2]);
-    const r = Math.min(9.15, width*0.22) * tx.scale;
-    ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.stroke();
-  }
+  const [cx,cy] = tx.project([length/2,width/2]);
+  const r = Math.min(9.15, width*0.22) * tx.scale;
+  ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.stroke();
 }
 
 function cueMark(ctx,cue,coords) {
@@ -165,13 +158,12 @@ function cueMark(ctx,cue,coords) {
   if (cue.label && cue.kind !== 'ball') pill(ctx,cue.label.slice(0,50),x,y-14,color);
 }
 
-// Draw a fading motion trail behind a player
 function drawTrail(ctx,tx,actorId,trail,color) {
   if (!trail || trail.length < 2) return;
   ctx.beginPath();
   const len = trail.length;
   trail.forEach((p,i) => {
-    const alpha = i / len; // 0 at oldest, 1 at newest
+    const alpha = i / len;
     const [px,py] = tx.project([p.x,p.y]);
     if (i === 0) ctx.moveTo(px,py);
     else ctx.lineTo(px,py);
@@ -183,10 +175,8 @@ function drawTrail(ctx,tx,actorId,trail,color) {
   ctx.globalAlpha = 1.0;
 }
 
-// Draw formation connection lines between players of the same role
 function drawFormationLines(ctx,tx,players,entities,layers) {
   if (!layers?.tactics) return;
-  // Group actors by formation role
   const byRole = new Map();
   for (const [id,p] of Object.entries(players)) {
     if (!p.pitch || !point(p.pitch)) continue;
@@ -196,17 +186,14 @@ function drawFormationLines(ctx,tx,players,entities,layers) {
     if (!byRole.has(role)) byRole.set(role, []);
     byRole.get(role).push({id, pitch: p.pitch});
   }
-  // Draw convex hull-ish lines connecting same-role players
   for (const [role, members] of byRole) {
     if (members.length < 2) continue;
-    // Sort by X position to draw a line across the formation
     members.sort((a,b) => a.pitch[0] - b.pitch[0]);
     ctx.beginPath();
     members.forEach((m,i) => {
       const [x,y] = tx.project(m.pitch);
       i === 0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
     });
-    // Map role to color
     const roleColors = {
       goalkeeper:'#8bd3ff',defender:'#ff96ae',pivot:'#f4c578',
       midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'
@@ -221,7 +208,6 @@ function drawFormationLines(ctx,tx,players,entities,layers) {
   }
 }
 
-// Draw ball trail
 function drawBallTrail(ctx,tx) {
   if (ballTrailState.length < 2) return;
   ctx.beginPath();
@@ -239,14 +225,12 @@ function drawBallTrail(ctx,tx) {
   ctx.globalAlpha = 1.0;
 }
 
-// Draw event markers that persist for a short window after they occur
 function drawPersistentEvents(ctx,segment,t,tx,layers) {
   if (layers.events === false) return;
   const evts=segment.events??[];
-  const persistenceMs = 3000; // Show event for 3s after it occurs
+  const persistenceMs = 3000;
   const now = t;
   for (const ev of evts) {
-    // Show event if it's currently active OR just ended recently
     const isActive = ev.start <= t && t < ev.end;
     const justEnded = ev.end < t && (t - ev.end) <= persistenceMs;
     if (!isActive && !justEnded) continue;
@@ -275,7 +259,6 @@ function actors(ctx,data,frame,tx,view,layers) {
     if (entity.role==='referee' && layers?.referee===false) continue;
     const team=data.teams.find(t=>t.id===entity.team);
     const fill=team?.color || '#64748b';
-    // Formation-role based ring color
     const roleRings={
       goalkeeper:'#8bd3ff',defender:'#ff96ae',pivot:'#f4c578',
       midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'};
@@ -289,7 +272,6 @@ function actors(ctx,data,frame,tx,view,layers) {
     }
     placed.push([dx,dy]);
 
-    // --- Trail ---
     if (view === 'radar' && layers.trails !== false) {
       if (!trailState.has(id)) trailState.set(id, []);
       const trail = trailState.get(id);
@@ -298,7 +280,6 @@ function actors(ctx,data,frame,tx,view,layers) {
       drawTrail(ctx,tx,id,trail,fill);
     }
 
-    // --- Draw player dot ---
     if (dx!==x || dy!==y) {path(ctx,[[x,y],[dx,dy]]);ctx.strokeStyle='#c2dfd7';ctx.lineWidth=1;ctx.stroke();}
     const r = view==='radar' ? speedRadius(player.speed) : radius;
     dot(ctx,dx,dy,r,fill,ring,1.5);
@@ -310,12 +291,10 @@ function actors(ctx,data,frame,tx,view,layers) {
       Math.max(tx.x+28,Math.min(tx.x+tx.w-28,dx)),Math.min(tx.y+tx.h-9,dy+radius+9),'#eef5fb',10);
   }
 
-  // --- Formation lines (radar only) ---
   if (view === 'radar' && layers.formations !== false) {
     drawFormationLines(ctx,tx,frame.players,data.actors,layers);
   }
 
-  // --- Ball trail (radar only) ---
   if (view === 'radar' && layers.ball !== false && frame.ball && frame.ball.pitch && point(frame.ball.pitch)) {
     ballTrailState.push({x:frame.ball.pitch[0],y:frame.ball.pitch[1],t:now});
     if (ballTrailState.length > BALL_TRAIL_SIZE) ballTrailState.shift();
@@ -333,13 +312,11 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   if (!surface) return;
   const {ctx,w,h}=surface;
   const radar=view==='radar';
-  // Apply radar zoom and pan to the viewport
   let tx;
   if (radar) {
     const z = (layers && layers.radarZoom != null) ? layers.radarZoom : 1;
     const pan = (layers && layers.radarPan) ? layers.radarPan : {x:0,y:0};
     const base = viewport(w,h,data.pitch,16);
-    // Scale around center, then apply pan offset
     const cx = base.x + base.w/2;
     const cy = base.y + base.h/2;
     const nw = base.w * z;
@@ -365,7 +342,6 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   if (!radar && !layers.video) {ctx.restore();return;}
   const timed = activeCues(segment,t);
   if (radar) {
-    // Draw persistent events first (behind players)
     drawPersistentEvents(ctx,segment,t,tx,layers);
     renderFormations(ctx,segment,t,tx,layers);
     renderEvents(ctx,segment,t,tx,layers);

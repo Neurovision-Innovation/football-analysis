@@ -14,6 +14,7 @@ import numpy as np
 from .errors import AnalysisCancelled
 from .sources import sampled_fingerprint
 from . import events, formation
+from .calibration import suggest_corners
 
 
 def probe_hash(path):
@@ -298,7 +299,46 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
         scale = min(1, 1280 / width, 960 / height)
         start_ms = float(options.get("start") or 0) * 1000
         end_ms = float(options.get("end") or float("inf")) * 1000
-        calib = fit_calibration(options.get("calibration"), width, height, pitch, offset)
+
+        # --- Automatic calibration from the first decoded frame ---
+        auto_calib = None
+        if options.get("calibration") is None:
+            # Read the first frame from FFmpeg stdout for calibration
+            raw = stdin.read(frame_size)
+            if len(raw) == frame_size:
+                probe_arr = np.frombuffer(raw, dtype=np.uint8).reshape(
+                    pipe_height, pipe_width, 3
+                )
+                try:
+                    suggested = suggest_corners(probe_arr, pitch)
+                except Exception:
+                    suggested = None
+                if suggested and suggested.get("corners") and suggested.get("confidence", 0) >= 0.5:
+                    auto_calib = {
+                        "mode": "fixed",
+                        "image": suggested["corners"],
+                        "start": start_ms,
+                        "end": end_ms,
+                    }
+                    # Re-process this first frame through the normal loop
+                    # by prepending it to the frame stream. We store it
+                    # as the first frame to process.
+                    _first_frame_arr = probe_arr
+                    _first_frame_t = round(frame_index * frame_interval_ms + offset)
+                else:
+                    _first_frame_arr = None
+                    _first_frame_t = None
+            else:
+                _first_frame_arr = None
+                _first_frame_t = None
+        else:
+            _first_frame_arr = None
+            _first_frame_t = None
+
+        calib = fit_calibration(
+            options.get("calibration") or auto_calib,
+            width, height, pitch, offset,
+        )
         prev_thumb = None
 
         def collect(t, arr, shot, active, detections):
@@ -373,11 +413,20 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
 
         while True:
             check_cancelled()
-            raw = stdin.read(frame_size)
-            if len(raw) < frame_size:
-                break
-            arr = np.frombuffer(raw, dtype=np.uint8).reshape(pipe_height, pipe_width, 3)
-            t = round(frame_index * frame_interval_ms + offset)
+            # Process the first frame that was already read for calibration
+            if _first_frame_arr is not None:
+                arr = _first_frame_arr
+                t = _first_frame_t
+                _first_frame_arr = None
+                _first_frame_t = None
+            else:
+                raw = stdin.read(frame_size)
+                if len(raw) < frame_size:
+                    break
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape(
+                    pipe_height, pipe_width, 3
+                )
+                t = round(frame_index * frame_interval_ms + offset)
             if t >= end_ms:
                 break
             if t < start_ms:
@@ -433,10 +482,51 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
             duration = float(container.duration or 0) / 1000
             start_ms = float(options.get("start") or 0) * 1000
             end_ms = float(options.get("end") or duration) * 1000
-            calib = fit_calibration(options.get("calibration"), width, height, pitch, offset)
+            scale = min(1, 1280 / width, 960 / height)
+
+            # --- Automatic calibration from the first decoded frame ---
+            # If no calibration is provided, run pitch-line detection on the
+            # first frame so ball pitch projection and speed estimation work
+            # without manual corner marking.
+            auto_calib = None
+            if options.get("calibration") is None:
+                try:
+                    seek_ts = int(start_ms / 1000 / float(stream.time_base))
+                    container.seek(seek_ts, stream=stream)
+                except Exception:
+                    pass
+                for _probe_frame in container.decode(stream):
+                    if _probe_frame.pts is None or _probe_frame.time_base is None:
+                        continue
+                    probe_arr = _probe_frame.reformat(
+                        width=round(width * scale),
+                        height=round(height * scale),
+                        format="bgr24",
+                    ).to_ndarray()
+                    try:
+                        suggested = suggest_corners(probe_arr, pitch)
+                    except Exception:
+                        suggested = None
+                    if suggested and suggested.get("corners") and suggested.get("confidence", 0) >= 0.5:
+                        auto_calib = {
+                            "mode": "fixed",
+                            "image": suggested["corners"],
+                            "start": start_ms,
+                            "end": end_ms,
+                        }
+                    break
+                # Re-seek to the analysis start for the real decode loop
+                try:
+                    seek_ts = int(start_ms / 1000 / float(stream.time_base))
+                    container.seek(seek_ts, stream=stream)
+                except Exception:
+                    pass
+            calib = fit_calibration(
+                options.get("calibration") or auto_calib,
+                width, height, pitch, offset,
+            )
             first = (container.start_time / av.time_base if container.start_time is not None else
                      stream.start_time * stream.time_base if stream.start_time is not None else None)
-            scale = min(1, 1280 / width, 960 / height)
             prev = None
 
             # Seek to the analysis start position so we don't decode the entire
