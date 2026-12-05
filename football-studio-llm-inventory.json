@@ -1,0 +1,418 @@
+﻿[
+    {
+        "baseUrl":  "http://192.168.1.124:8080/v1",
+        "modelList":  "OK",
+        "modelCount":  79,
+        "models":  [
+                       {
+                           "id":  "big",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "claude-sonnet",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "coder",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "coder-next",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "embed",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "gemma",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "gemma-4",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "gemma-4-26b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "gemma-4-26b-a4b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "glm",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "glm-4-5-air",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "glm-air",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "gpt-4o",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "gpt-4o-mini",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "gpt-oss",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "gpt-oss-20b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "import-e2e2-tuned",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "import-e2e2-tuned",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "mega",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "mega-distributed",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "mega-x",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "mini-me",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "neurovision-mini",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "neurovision-mini",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "nv-coder-next",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nv-primary",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nv-secondary",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nv-vision",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nv-vision-8b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/bigcode/starcoder2-15b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/fastino/gliner2-pii",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/google/gemma-3-12b-it",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/google/gemma-3-4b-it",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/minimaxai/minimax-m3.1-flash",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/mistralai/mistral-large-4-1t-a52b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/moonshotai/kimi-k3.1-pro",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/ai-synthetic-video-detector",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/cosmos-reason2-8b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/embed-qa-4",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/ising-calibration-1.5-31b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/llama-3.1-nemoguard-8b-topic-control",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/llama-3.2-nv-embedqa-1b-v1",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3.5-bolt-e4b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3.5-content-safety",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3.5-embed-1b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3.5-embed-8b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nv-embedqa-mistral-7b-v2",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/nvclip",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/nvidia/riva-translate-4b-instruct-v2",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/poolside/laguna-xs-2.1",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/snowflake/arctic-embed-l",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/stepfun-ai/step-5-preview",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "nvidia/z-ai/glm-5.3-flash",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "o3-mini",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "o4-mini",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen-big",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "qwen-coder",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen-vl",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen25-coder-14b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen3-30b",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "qwen3-30b-a3b-fast",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "qwen3-30b-a3b-offload",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "qwen3-30b-fast",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "qwen3-embed",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "qwen3-next",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen3-next-80b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen3-next-80b-x",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "qwen3-vl-8b",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "text-embedding-3-small",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "tts-xtts",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "vision",
+                           "reportedStatus":  "unloaded"
+                       },
+                       {
+                           "id":  "voice",
+                           "reportedStatus":  "loaded"
+                       },
+                       {
+                           "id":  "whisper-local",
+                           "reportedStatus":  "unloaded"
+                       }
+                   ],
+        "chat":  {
+                     "model":  "big",
+                     "result":  "Answered OK",
+                     "milliseconds":  9575
+                 }
+    },
+    {
+        "baseUrl":  "http://192.168.1.111:8083/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://192.168.1.124:8083/v1",
+        "modelList":  "The operation has timed out.",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://192.168.1.111:8080/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://127.0.0.1:8080/v1",
+        "modelList":  "OK",
+        "modelCount":  1,
+        "models":  [
+                       {
+                           "id":  "C:\\projectos\\ai\\football-analysis-system\\models\\llama-3.2-3b-instruct-q4_k_m.gguf",
+                           "reportedStatus":  "unknown"
+                       }
+                   ],
+        "chat":  {
+                     "model":  "C:\\projectos\\ai\\football-analysis-system\\models\\llama-3.2-3b-instruct-q4_k_m.gguf",
+                     "result":  "A ligação subjacente foi fechada: Uma ligação que esperava ser mantida activa foi terminada pelo servidor.",
+                     "milliseconds":  11191
+                 }
+    },
+    {
+        "baseUrl":  "http://127.0.0.1:8081/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://127.0.0.1:8082/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://127.0.0.1:8083/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://127.0.0.1:8084/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    },
+    {
+        "baseUrl":  "http://127.0.0.1:8090/v1",
+        "modelList":  "Não é possível estabelecer ligação com o servidor remoto",
+        "modelCount":  0,
+        "models":  [
+
+                   ],
+        "chat":  null
+    }
+]

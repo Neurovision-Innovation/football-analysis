@@ -1,5 +1,16 @@
 import {activeCues,frameAt,geometryAt,layerAllows,KINDS,point} from './timeline.js';
 
+// Trail history size (positions kept per actor for motion trails)
+const TRAIL_SIZE = 8;
+const BALL_TRAIL_SIZE = 6;
+
+// Persistent trail state: actorId -> array of {x,y,t,speed}
+const trailState = new Map();
+// Ball trail state
+const ballTrailState = [];
+// Last render time for smooth interpolation
+let lastRenderTime = 0;
+
 function setup(canvas) {
   const size = canvas.getBoundingClientRect();
   const scale = window.devicePixelRatio || 1;
@@ -72,6 +83,20 @@ function arrow(ctx,a,b,color) {
   ctx.fill();
 }
 
+function speedColor(speed) {
+  // Green (slow) -> Yellow (medium) -> Red (fast)
+  if (!Number.isFinite(speed) || speed <= 0) return '#8bd3ff';
+  if (speed < 5) return '#4ade80';
+  if (speed < 10) return '#fbbf24';
+  if (speed < 15) return '#f97316';
+  return '#ef4444';
+}
+
+function speedRadius(speed) {
+  if (!Number.isFinite(speed)) return 14;
+  return Math.max(10, Math.min(22, 14 + speed * 0.6));
+}
+
 function pitch(ctx,tx,size,footprint,layers) {
   const [length,width] = size;
   ctx.fillStyle = '#152d28';
@@ -113,6 +138,12 @@ function pitch(ctx,tx,size,footprint,layers) {
       ctx.strokeRect(x,y,depth*tx.scale,half*2*tx.scale);
     }
   }
+  // Center circle
+  if (layers?.lines !== false) {
+    const [cx,cy] = tx.project([length/2,width/2]);
+    const r = Math.min(9.15, width*0.22) * tx.scale;
+    ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.stroke();
+  }
 }
 
 function cueMark(ctx,cue,coords) {
@@ -134,10 +165,109 @@ function cueMark(ctx,cue,coords) {
   if (cue.label && cue.kind !== 'ball') pill(ctx,cue.label.slice(0,50),x,y-14,color);
 }
 
+// Draw a fading motion trail behind a player
+function drawTrail(ctx,tx,actorId,trail,color) {
+  if (!trail || trail.length < 2) return;
+  ctx.beginPath();
+  const len = trail.length;
+  trail.forEach((p,i) => {
+    const alpha = i / len; // 0 at oldest, 1 at newest
+    const [px,py] = tx.project([p.x,p.y]);
+    if (i === 0) ctx.moveTo(px,py);
+    else ctx.lineTo(px,py);
+  });
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.35;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.globalAlpha = 1.0;
+}
+
+// Draw formation connection lines between players of the same role
+function drawFormationLines(ctx,tx,players,entities,layers) {
+  if (!layers?.tactics) return;
+  // Group actors by formation role
+  const byRole = new Map();
+  for (const [id,p] of Object.entries(players)) {
+    if (!p.pitch || !point(p.pitch)) continue;
+    const ent = entities[id];
+    if (!ent) continue;
+    const role = ent.formation_role || ent.role || 'player';
+    if (!byRole.has(role)) byRole.set(role, []);
+    byRole.get(role).push({id, pitch: p.pitch});
+  }
+  // Draw convex hull-ish lines connecting same-role players
+  for (const [role, members] of byRole) {
+    if (members.length < 2) continue;
+    // Sort by X position to draw a line across the formation
+    members.sort((a,b) => a.pitch[0] - b.pitch[0]);
+    ctx.beginPath();
+    members.forEach((m,i) => {
+      const [x,y] = tx.project(m.pitch);
+      i === 0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
+    });
+    // Map role to color
+    const roleColors = {
+      goalkeeper:'#8bd3ff',defender:'#ff96ae',pivot:'#f4c578',
+      midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'
+    };
+    ctx.strokeStyle = roleColors[role] || '#aacabe';
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4,4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1.0;
+  }
+}
+
+// Draw ball trail
+function drawBallTrail(ctx,tx) {
+  if (ballTrailState.length < 2) return;
+  ctx.beginPath();
+  const len = ballTrailState.length;
+  ballTrailState.forEach((p,i) => {
+    const alpha = i / len;
+    const [px,py] = tx.project([p.x,p.y]);
+    if (i === 0) ctx.moveTo(px,py);
+    else ctx.lineTo(px,py);
+  });
+  ctx.strokeStyle = '#fff';
+  ctx.globalAlpha = 0.4;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.globalAlpha = 1.0;
+}
+
+// Draw event markers that persist for a short window after they occur
+function drawPersistentEvents(ctx,segment,t,tx,layers) {
+  if (layers.events === false) return;
+  const evts=segment.events??[];
+  const persistenceMs = 3000; // Show event for 3s after it occurs
+  const now = t;
+  for (const ev of evts) {
+    // Show event if it's currently active OR just ended recently
+    const isActive = ev.start <= t && t < ev.end;
+    const justEnded = ev.end < t && (t - ev.end) <= persistenceMs;
+    if (!isActive && !justEnded) continue;
+    const pts=ev.pitch??[];
+    if (pts.length) {
+      const [x,y]=tx.project(pts[0]);
+      const colors={goal:'#ffd700',corner_kick:'#ffd700',penalty:'#ff6b6b',free_kick:'#4ecdc4',
+        kick_off:'#4ecdc4',offside:'#ff6b6b',hand_ball:'#ff6b6b',ball_out:'#95a5a6',fault:'#e74c3c'};
+      const alpha = justEnded ? 0.4 : 1.0;
+      ctx.globalAlpha = alpha;
+      eventMark(ctx,ev.kind,x,y,colors[ev.kind]??'#95a5a6',ev.label.slice(0,20));
+      ctx.globalAlpha = 1.0;
+    }
+  }
+}
+
 function actors(ctx,data,frame,tx,view,layers) {
   const placed = [];
   const key = view==='video'?'image':'pitch';
   const radius = view==='radar'?14:10;
+  const now = frame.t;
   for (const [id,player] of Object.entries(frame.players)) {
     if (!point(player[key]) || ['occluded','off_camera'].includes(player.status)) continue;
     const entity=data.actors[id];
@@ -158,8 +288,20 @@ function actors(ctx,data,frame,tx,view,layers) {
       if (placed.every(([a,b])=>Math.hypot(a-px,b-py)>radius*1.72)) {dx=px;dy=py;break;}
     }
     placed.push([dx,dy]);
+
+    // --- Trail ---
+    if (view === 'radar' && layers.trails !== false) {
+      if (!trailState.has(id)) trailState.set(id, []);
+      const trail = trailState.get(id);
+      trail.push({x,y,t:now,speed:player.speed||0});
+      if (trail.length > TRAIL_SIZE) trail.shift();
+      drawTrail(ctx,tx,id,trail,fill);
+    }
+
+    // --- Draw player dot ---
     if (dx!==x || dy!==y) {path(ctx,[[x,y],[dx,dy]]);ctx.strokeStyle='#c2dfd7';ctx.lineWidth=1;ctx.stroke();}
-    dot(ctx,dx,dy,radius,fill,ring,1.5);
+    const r = view==='radar' ? speedRadius(player.speed) : radius;
+    dot(ctx,dx,dy,r,fill,ring,1.5);
     ctx.fillStyle = parseInt(fill.slice(1,3),16) + parseInt(fill.slice(3,5),16) > 250 ? '#111923':'#ffffff';
     ctx.textAlign='center';ctx.textBaseline='middle';
     ctx.font=(view==='radar'?'700 11px':'750 9px')+' system-ui';
@@ -167,109 +309,17 @@ function actors(ctx,data,frame,tx,view,layers) {
     if (layers.speeds && Number.isFinite(player.speed)) pill(ctx,player.speed.toFixed(1)+' km/h',
       Math.max(tx.x+28,Math.min(tx.x+tx.w-28,dx)),Math.min(tx.y+tx.h-9,dy+radius+9),'#eef5fb',10);
   }
-}
 
-function eventMark(ctx,kind,x,y,color,label) {
-  ctx.save();
-  ctx.translate(x,y);
-  switch(kind) {
-    case 'goal':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(-12,-12);ctx.lineTo(12,12);ctx.moveTo(-12,12);ctx.lineTo(12,-12);ctx.stroke();
-      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,8,0,Math.PI*2);ctx.fill();
-      break;
-    case 'corner_kick':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(0,-14);ctx.lineTo(0,14);ctx.moveTo(-14,0);ctx.lineTo(14,0);ctx.stroke();
-      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,6,0,Math.PI*2);ctx.fill();
-      break;
-    case 'penalty':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.arc(0,0,10,0,Math.PI*2);ctx.stroke();
-      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,4,0,Math.PI*2);ctx.fill();
-      break;
-    case 'free_kick':
-      ctx.strokeStyle=color;ctx.lineWidth=2;
-      ctx.beginPath();ctx.arc(0,0,8,0,Math.PI*2);ctx.stroke();
-      for (let i=-1;i<=1;i+=2) {ctx.beginPath();ctx.moveTo(i*14,-8);ctx.lineTo(i*14,8);ctx.stroke();}
-      break;
-    case 'kick_off':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.arc(0,0,10,0,Math.PI*2);ctx.stroke();
-      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,4,0,Math.PI*2);ctx.fill();
-      break;
-    case 'offside':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(-12,0);ctx.lineTo(12,0);ctx.moveTo(0,-8);ctx.lineTo(0,8);ctx.stroke();
-      break;
-    case 'hand_ball':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(-8,-8);ctx.lineTo(8,8);ctx.moveTo(-8,8);ctx.lineTo(8,-8);ctx.stroke();
-      break;
-    case 'ball_out':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(-10,-10);ctx.lineTo(10,10);ctx.moveTo(-10,10);ctx.lineTo(10,-10);ctx.stroke();
-      break;
-    case 'fault':
-      ctx.strokeStyle=color;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(0,-12);ctx.lineTo(0,12);ctx.moveTo(-6,4);ctx.lineTo(6,4);ctx.stroke();
-      break;
-    default:
-      ctx.fillStyle=color;ctx.beginPath();ctx.arc(0,0,7,0,Math.PI*2);ctx.fill();
+  // --- Formation lines (radar only) ---
+  if (view === 'radar' && layers.formations !== false) {
+    drawFormationLines(ctx,tx,frame.players,data.actors,layers);
   }
-  if (label) {ctx.fillStyle='#000';ctx.font='700 10px system-ui';ctx.textAlign='center';ctx.textBaseline='bottom';ctx.fillText(label,0,16);}
-  ctx.restore();
-}
 
-function renderEvents(ctx,segment,t,tx,layers) {
-  if (layers.events === false) return;
-  const evts=segment.events??[];
-  for (const ev of evts) {
-    if (ev.start <= t && t < ev.end) {
-      const pts=ev.pitch??[];
-      if (pts.length) {
-        const [x,y]=tx.project(pts[0]);
-        const colors={goal:'#ffd700',corner_kick:'#ffd700',penalty:'#ff6b6b',free_kick:'#4ecdc4',
-          kick_off:'#4ecdc4',offside:'#ff6b6b',hand_ball:'#ff6b6b',ball_out:'#95a5a6',fault:'#e74c3c'};
-        eventMark(ctx,ev.kind,x,y,colors[ev.kind]??'#95a5a6',ev.label.slice(0,20));
-      }
-    }
-  }
-}
-
-function renderFormations(ctx,segment,t,tx,layers) {
-  if (layers.formations === false) return;
-  const fms=segment.formations??[];
-  const colors={defense_block:'#ff96ae33',attacking_block:'#83edab33',midfield_block:'#8eafff33'};
-  for (const fm of fms) {
-    if (fm.start <= t && t < fm.end) {
-      const positions=fm.pitch_positions??{};
-      const pts=Object.values(positions).filter(point);
-      if (pts.length>=3) {
-        ctx.fillStyle=colors[fm.kind]??'#95a5a633';
-        ctx.beginPath();
-        pts.forEach((p,i)=>i===0?ctx.moveTo(...tx.project(p)):ctx.lineTo(...tx.project(p)));
-        ctx.closePath();ctx.fill();
-        ctx.strokeStyle=colors[fm.kind]??'#95a5a6';ctx.lineWidth=1;ctx.stroke();
-      }
-    }
-  }
-}
-
-function renderTactics(ctx,segment,t,tx,layers) {
-  if (layers.tactics === false) return;
-  const tacs=segment.tactics??[];
-  for (const tac of tacs) {
-    if (tac.start <= t && t < tac.end) {
-      const positions=tac.pitch_positions??{};
-      const pts=Object.values(positions).filter(point);
-      if (pts.length>=2) {
-        ctx.strokeStyle='#ffd700';ctx.lineWidth=2;ctx.setLineDash([6,4]);
-        ctx.beginPath();
-        pts.forEach((p,i)=>i===0?ctx.moveTo(...tx.project(p)):ctx.lineTo(...tx.project(p)));
-        ctx.stroke();ctx.setLineDash([]);
-      }
-    }
+  // --- Ball trail (radar only) ---
+  if (view === 'radar' && layers.ball !== false && frame.ball && frame.ball.pitch && point(frame.ball.pitch)) {
+    ballTrailState.push({x:frame.ball.pitch[0],y:frame.ball.pitch[1],t:now});
+    if (ballTrailState.length > BALL_TRAIL_SIZE) ballTrailState.shift();
+    drawBallTrail(ctx,tx);
   }
 }
 
@@ -283,7 +333,31 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   if (!surface) return;
   const {ctx,w,h}=surface;
   const radar=view==='radar';
-  const tx=viewport(w,h,radar?data.pitch:data.source.size,radar?16:0);
+  // Apply radar zoom and pan to the viewport
+  let tx;
+  if (radar) {
+    const z = (layers && layers.radarZoom != null) ? layers.radarZoom : 1;
+    const pan = (layers && layers.radarPan) ? layers.radarPan : {x:0,y:0};
+    const base = viewport(w,h,data.pitch,16);
+    // Scale around center, then apply pan offset
+    const cx = base.x + base.w/2;
+    const cy = base.y + base.h/2;
+    const nw = base.w * z;
+    const nh = base.h * z;
+    tx = {
+      x: cx - nw/2 + pan.x,
+      y: cy - nh/2 + pan.y,
+      w: nw, h: nh, scale: base.scale * z,
+      project: p => [cx - nw/2 + pan.x + (p[0] - data.pitch[0]/2) * base.scale * z + nw/2,
+                     cy - nh/2 + pan.y + (p[1] - data.pitch[1]/2) * base.scale * z + nh/2],
+      unproject: p => [
+        data.pitch[0]/2 + (p[0] - (cx - nw/2 + pan.x)) / (base.scale * z),
+        data.pitch[1]/2 + (p[1] - (cy - nh/2 + pan.y)) / (base.scale * z)
+      ]
+    };
+  } else {
+    tx = viewport(w,h,data.source.size,0);
+  }
   const frame=frameAt(segment.frames,t);
   if (radar) pitch(ctx,tx,data.pitch,frame.footprint,layers);
   ctx.save();
@@ -291,6 +365,8 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   if (!radar && !layers.video) {ctx.restore();return;}
   const timed = activeCues(segment,t);
   if (radar) {
+    // Draw persistent events first (behind players)
+    drawPersistentEvents(ctx,segment,t,tx,layers);
     renderFormations(ctx,segment,t,tx,layers);
     renderEvents(ctx,segment,t,tx,layers);
     renderTactics(ctx,segment,t,tx,layers);

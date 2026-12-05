@@ -11,7 +11,8 @@ import {uploadFile} from './uploads';
 import './style.css';
 
 const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true,
-  referee:true,goals:true,areas:true,lines:true,marks:true,tags:true,annotations:true,metadata:true};
+  referee:true,goals:true,areas:true,lines:true,marks:true,tags:true,annotations:true,metadata:true,
+  trails:true};
 const pointsNeeded={attack:2,defence:2,buildup:2,recovery:2,transition:2,pass:2,lane:2,
   space:3,hole:3,highlight:1,tag:1,ball:1,phase:0,calibrate:4,
   mark:1,line:2,area:3,description:0};
@@ -127,6 +128,10 @@ function Studio() {
   const seekNext=useRef(null), frameTime=useRef(null), mediaRequest=useRef(0), polling=useRef(0), lastUpdate=useRef(0);
   const activeJob=useRef(''), uploadAbort=useRef(null);
   const newFile=useRef(null);
+  // Radar view state (zoom + pan)
+  const radarZoom=useRef(1);
+  const radarPan=useRef({x:0,y:0});
+  const radarDrag=useRef({active:false,start:{x:0,y:0},pan:{x:0,y:0}});
   const segment=data?.segments.find(s=>s.id===segmentId)??data?.segments[0];
   const cues=segment?.cues??[];
   const phase=segment?activeCues(segment,time).filter(c=>c.kind==='phase').at(-1):null;
@@ -142,6 +147,9 @@ function Studio() {
     const s=renderState.current;
     if(!s?.data||!s.segment)return;
     const layers=s.identityBlocked?{...s.layers,players:false,tactics:false,ball:false,footprint:false}:s.layers;
+    // Pass radar transform state into layers for paint
+    if(s.radarZoom!=null) layers.radarZoom=s.radarZoom;
+    if(s.radarPan!=null) layers.radarPan=s.radarPan;
     for(const [ref,view] of [[videoCanvas,'video'],[radar,'radar']]){
       if(ref.current)paint(ref.current,s.data,s.segment,t,view,layers,s.drawing);
     }
@@ -593,6 +601,95 @@ function Studio() {
     }
   }
 
+  // ---- Radar controls ----
+  function radarZoomIn() {
+    radarZoom.current = Math.min(3, radarZoom.current * 1.25);
+    render(frameTime.current ?? time);
+  }
+  function radarZoomOut() {
+    radarZoom.current = Math.max(0.4, radarZoom.current / 1.25);
+    render(frameTime.current ?? time);
+  }
+  function radarReset() {
+    radarZoom.current = 1;
+    radarPan.current = {x:0, y:0};
+    render(frameTime.current ?? time);
+  }
+  function radarPanBy(dx, dy) {
+    radarPan.current = {x: radarPan.current.x + dx, y: radarPan.current.y + dy};
+    render(frameTime.current ?? time);
+  }
+
+  function handleKeyDown(e) {
+    if (tab !== 'review') return;
+    switch(e.key) {
+      case 'ArrowLeft': e.preventDefault(); radarPanBy(-30, 0); break;
+      case 'ArrowRight': e.preventDefault(); radarPanBy(30, 0); break;
+      case 'ArrowUp': e.preventDefault(); radarPanBy(0, -30); break;
+      case 'ArrowDown': e.preventDefault(); radarPanBy(0, 30); break;
+      case '=': case '+': e.preventDefault(); radarZoomIn(); break;
+      case '-': e.preventDefault(); radarZoomOut(); break;
+      case '0': e.preventDefault(); radarReset(); break;
+    }
+  }
+
+  useEffect(()=>{
+    window.addEventListener('keydown', handleKeyDown);
+    return ()=>window.removeEventListener('keydown', handleKeyDown);
+  },[]);
+
+  // Radar canvas mouse drag + wheel
+  useEffect(()=>{
+    const r = radar.current;
+    if(!r) return;
+    let startX=0, startY=0, startPan={x:0,y:0};
+    function onDown(e){
+      radarDrag.current.active=true;
+      radarDrag.current.start={x:e.clientX,y:e.clientY};
+      radarDrag.current.pan={x:radarPan.current.x,y:radarPan.current.y};
+      r.setPointerCapture(e.pointerId);
+    }
+    function onMove(e){
+      if(!radarDrag.current.active) return;
+      const dx = e.clientX - radarDrag.current.start.x;
+      const dy = e.clientY - radarDrag.current.start.y;
+      radarPan.current = {x: radarDrag.current.pan.x + dx, y: radarDrag.current.pan.y + dy};
+      render(frameTime.current ?? time);
+    }
+    function onUp(){
+      radarDrag.current.active=false;
+      r.releasePointerCapture();
+    }
+    function onWheel(e){
+      e.preventDefault();
+      const zoomFactor = e.deltaY > 0 ? 1/1.1 : 1.1;
+      const oldZ = radarZoom.current;
+      radarZoom.current = Math.min(3, Math.max(0.4, oldZ * zoomFactor));
+      // Zoom toward cursor position
+      const rect = r.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      const zoomDelta = radarZoom.current - oldZ;
+      // Adjust pan to keep cursor position fixed
+      const scale = 1080 * 1.5; // rough pitch width * scale factor approximation
+      radarPan.current.x -= (cx - rect.width/2) * (zoomFactor - 1) * 0.5;
+      radarPan.current.y -= (cy - rect.height/2) * (zoomFactor - 1) * 0.5;
+      render(frameTime.current ?? time);
+    }
+    r.addEventListener('pointerdown', onDown);
+    r.addEventListener('pointermove', onMove);
+    r.addEventListener('pointerup', onUp);
+    r.addEventListener('pointercancel', onUp);
+    r.addEventListener('wheel', onWheel, {passive:false});
+    return ()=>{
+      r.removeEventListener('pointerdown', onDown);
+      r.removeEventListener('pointermove', onMove);
+      r.removeEventListener('pointerup', onUp);
+      r.removeEventListener('pointercancel', onUp);
+      r.removeEventListener('wheel', onWheel);
+    };
+  },[]);
+
   function captureCoachFrame() {
     const v=video.current;
     if (!v || v.readyState<2 || v.seeking) {
@@ -718,6 +815,13 @@ function Studio() {
               onClick={e=>tap(e,'radar')} aria-label="Top-down tactical radar"/></div>
             <div className="panel-foot">{data.teams.map(team=><span key={team.id} className="team">
               <i style={{background:team.color}}/>{team.name}</span>)}</div>
+            <div className="radar-controls">
+              <button type="button" onClick={radarZoomOut} title="Zoom out (−)">−</button>
+              <button type="button" onClick={radarReset} title="Reset view (0)">↻</button>
+              <button type="button" onClick={radarZoomIn} title="Zoom in (+)">+</button>
+              <span className="muted">Zoom: {(radarZoom.current*100).toFixed(0)}%</span>
+              <span className="muted">Drag to pan · Arrows to pan · Wheel to zoom</span>
+            </div>
           </section>
         </div>
         <section className="card timeline">
@@ -736,7 +840,7 @@ function Studio() {
           </div>
           <div className="layers">{Object.entries({players:'Players',speeds:'Speeds',tactics:'Tactics',ball:'Ball',
             footprint:'Camera area',referee:'Referee',goals:'Goals',areas:'Areas',lines:'Lines',
-            marks:'Marks',tags:'Tags',annotations:'Annotations',metadata:'Metadata'}).map(([k,name])=>
+            marks:'Marks',tags:'Tags',annotations:'Annotations',metadata:'Metadata',trails:'Trails'}).map(([k,name])=>
             <label key={k}><input type="checkbox" checked={layers[k]} onChange={e=>setLayers({...layers,[k]:e.target.checked})}/>{name}</label>)}</div>
         </section>
         <div className="workspace">

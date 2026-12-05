@@ -130,11 +130,12 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
         }
 
     def prepare_hls(job, report, should_cancel):
-        """Stream an HLS playlist through FFmpeg into the pipe analyzer.
+        """Prepare an HLS stream for pipe analysis.
 
-        FFmpeg reads the HLS URL and emits raw BGR24 frames to stdout, which
-        are fed directly to ``analyze_pipe``. No full MP4 is downloaded to
-        disk; segments are cached in the LRU segment cache for re-use.
+        Returns the stream URL as the "path"; the worker will call
+        ``analyze_pipe`` which spawns FFmpeg internally to decode the stream
+        and pipe raw BGR24 frames to the analysis loop. No full MP4 is
+        downloaded to disk; FFmpeg reads HLS segments directly from the CDN.
         """
         url = job.source["url"]
         width = int(job.options.get("width", 1280))
@@ -143,45 +144,14 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
         start_ms = float(job.options.get("start") or 0) * 1000
         end_ms = float(job.options.get("end") or 0) * 1000
 
-        # FFmpeg command: read HLS, output raw BGR24 to stdout
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-i", url,
-            "-f", "rawvideo", "-pix_fmt", "bgr24",
-            "-s", f"{width}x{height}",
-            "-r", str(fps),
-            "-",
-        ]
-        if start_ms > 0:
-            cmd.insert(3, "-ss")
-            cmd.insert(4, str(start_ms / 1000))
-        if end_ms > 0:
-            cmd.insert(len(cmd) - 1, "-t")
-            cmd.insert(len(cmd), str((end_ms - start_ms) / 1000))
-
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=10**7,
-        )
-
         options = dict(job.options)
         options["width"] = width
         options["height"] = height
         options["fps"] = fps
-
-        try:
-            result = analyze_pipe(
-                options,
-                report=lambda progress, message: report(progress * 0.85 + 0.15, message),
-                should_cancel=should_cancel,
-                stdin=proc.stdout,
-            )
-        finally:
-            proc.stdout.close()
-            proc.wait(timeout=10)
-            if proc.returncode not in (0, None):
-                stderr = proc.stderr.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"FFmpeg failed: {stderr}")
+        if start_ms > 0:
+            options["start"] = start_ms / 1000
+        if end_ms > 0:
+            options["end"] = end_ms / 1000
 
         # Hash the source URL for identity (no local file to hash)
         return {

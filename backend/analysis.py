@@ -224,8 +224,7 @@ def analyze(path, options, report=lambda *_: None, should_cancel=None):
     return _analyze_source(None, path, options, report, should_cancel)
 
 
-def analyze_pipe(options, report=lambda *_: None, should_cancel=None,
-                 stdin=None):
+def analyze_pipe(path, options, report=lambda *_: None, should_cancel=None):
     """Analyze raw BGR24 frames piped to stdin from FFmpeg.
 
     Options must include ``width``, ``height`` and ``fps``. Reads
@@ -272,11 +271,27 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
     pending = []
 
     if pipe_spec is not None:
-        # Pipe mode: read raw BGR24 frames from stdin.
+        # Pipe mode: read raw BGR24 frames from a spawned FFmpeg process.
         pipe_width, pipe_height, pipe_fps = pipe_spec
         frame_size = pipe_width * pipe_height * 3
+        _ffmpeg_proc = None
         if stdin is None:
-            stdin = sys.stdin.buffer
+            # Spawn FFmpeg to decode the stream URL and emit raw BGR24 frames.
+            import subprocess as _subprocess
+            ffmpeg_cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", path,
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", f"{pipe_width}x{pipe_height}",
+                "-r", str(pipe_fps),
+                "-",
+            ]
+            proc = _subprocess.Popen(
+                ffmpeg_cmd, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE,
+                bufsize=10**7,
+            )
+            stdin = proc.stdout
+            _ffmpeg_proc = proc
         frame_interval_ms = 1000.0 / pipe_fps
         frame_index = 0
         width, height = pipe_width, pipe_height
@@ -394,6 +409,16 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     collect(item_t, item_arr, item_shot, item_active, frame_detections)
                 pending.clear()
             frame_index += 1
+        # Clean up FFmpeg process
+        if _ffmpeg_proc is not None:
+            try:
+                _ffmpeg_proc.stdout.close()
+                _ffmpeg_proc.wait(timeout=10)
+            except Exception:
+                try:
+                    _ffmpeg_proc.kill()
+                except Exception:
+                    pass
     else:
         # File mode: use PyAV to decode the local file.
         with av.open(str(path)) as container:

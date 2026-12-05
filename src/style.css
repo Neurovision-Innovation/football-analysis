@@ -80,3 +80,6 @@ textarea{min-height:60px;resize:vertical}
 a{color:var(--mint)}
 .llm-result p,.llm-result li{white-space:pre-wrap;overflow-wrap:anywhere}
 .llm-result li{margin-block:8px}
+.radar-controls{display:flex;align-items:center;gap:6px;padding:8px 13px;background:var(--card);border-top:1px solid var(--stroke)}
+.radar-controls button{min-width:28px;padding:4px 6px;font-size:12px}
+.radar-controls .muted{font-size:11px;margin-left:10px}
