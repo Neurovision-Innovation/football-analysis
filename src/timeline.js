@@ -6,7 +6,18 @@ export const KINDS = {
   highlight: ['Highlight', '#7fe5e6'], tag: ['Tag', '#f7fbff'],
   ball: ['Ball observation', '#f7fbff'], phase: ['Phase', '#9cdbfc'],
   transition: ['Formation transition', '#83edab'],
+  mark: ['Mark', '#ffd166'], line: ['Line', '#8bd3ff'],
+  area: ['Area', '#8fe1b5'], description: ['Description', '#dfe7f5'],
 };
+
+export function layerAllows(kind, layers) {
+  if (!layers || layers.annotations === false) return false;
+  const map = {ball:'ball', tag:'tags', mark:'marks', line:'lines', pass:'lines', lane:'lines',
+    space:'areas', hole:'areas', area:'areas', event:'events', formation:'formations',
+    tactic:'tactics', transition:'tactics'};
+  const layer = map[kind] ?? 'tactics';
+  return layers[layer] !== false;
+}
 export const VIEW_KEY = {video: 'image', radar: 'pitch'};
 export const point = p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
 const finite = v => typeof v === 'number' && Number.isFinite(v);
@@ -123,6 +134,42 @@ export function validate(data) {
         }
       }
     }
+    // Events: timestamped match events (goal, corner, penalty, etc.)
+    const eventIds = new Set();
+    const validEventKinds = new Set(['goal','corner_kick','penalty','free_kick','kick_off',
+      'offside','hand_ball','ball_out','fault']);
+    for (const ev of (s.events ?? [])) {
+      if (!object(ev) || !idOK(ev.id) || eventIds.has(ev.id) ||
+        !validEventKinds.has(ev.kind) || typeof ev.label !== 'string' ||
+        !finite(ev.start) || !finite(ev.end) || ev.end <= ev.start ||
+        ev.start < s.start || ev.end > s.end) throw new Error('Invalid event.');
+      eventIds.add(ev.id);
+      if (ev.actors != null && (!Array.isArray(ev.actors) ||
+        !ev.actors.every(a => typeof a === 'string' && Object.hasOwn(data.actors, a)))) {
+        throw new Error('Invalid event actors.');
+      }
+    }
+    // Formations: sustained team shapes (defense_block, attacking_block, midfield_block)
+    const formationIds = new Set();
+    const validFormationKinds = new Set(['defense_block','attacking_block','midfield_block']);
+    for (const fm of (s.formations ?? [])) {
+      if (!object(fm) || !idOK(fm.id) || formationIds.has(fm.id) ||
+        !validFormationKinds.has(fm.kind) || typeof fm.label !== 'string' ||
+        !finite(fm.start) || !finite(fm.end) || fm.end <= fm.start ||
+        fm.start < s.start || fm.end > s.end) throw new Error('Invalid formation.');
+      formationIds.add(fm.id);
+      if (fm.pitch_positions != null && !object(fm.pitch_positions)) {
+        throw new Error('Invalid formation pitch positions.');
+      }
+    }
+    // Tactics: transitions and pattern observations
+    const tacticIds = new Set();
+    for (const tac of (s.tactics ?? [])) {
+      if (!object(tac) || !idOK(tac.id) || tacticIds.has(tac.id) ||
+        typeof tac.label !== 'string' || !finite(tac.start) || !finite(tac.end) ||
+        tac.end <= tac.start || tac.start < s.start || tac.end > s.end) throw new Error('Invalid tactic.');
+      tacticIds.add(tac.id);
+    }
   }
   return data;
 }
@@ -186,9 +233,9 @@ export function frameAt(frames, t) {
   const a = frames[idx - 1], b = frames[idx];
   const near = !a ? b : !b ? a : t - a.t <= b.t - t ? a : b;
   const empty = {players:{}, ball:null, footprint:null, projection:null};
-  if (!near || Math.abs(near.t - t) > 160) return empty;
+  if (!near || Math.abs(near.t - t) > 300) return empty;
   if (near.t === t) return near;
-  if (!a || !b || b.t - a.t > 310 || a.shot !== b.shot) {
+  if (!a || !b || b.t - a.t > 700 || a.shot !== b.shot) {
     return Math.abs(near.t - t) <= 55 ? near : empty;
   }
   const f = (t - a.t) / (b.t - a.t), players = {};
@@ -197,7 +244,7 @@ export function frameAt(frames, t) {
     const next = interpolateObservation(actor, b.players[id], f, shift);
     if (next) players[id] = next;
   }
-  const ball = b.t - a.t <= 180 ? interpolateObservation(a.ball, b.ball, f, 1 + (b.t - a.t) * .035) : null;
+  const ball = b.t - a.t <= 650 ? interpolateObservation(a.ball, b.ball, f, 1 + (b.t - a.t) * .035) : null;
   const footprint = a.footprint && b.footprint && a.footprint.length === b.footprint.length
     ? a.footprint.map((p,i) => fixed(p,b.footprint[i],f)) : null;
   return {players, ball, footprint, projection:footprint ? near.projection : null};

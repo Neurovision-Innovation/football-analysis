@@ -104,6 +104,41 @@ python -m backend.analysis /path/to/recording.mp4 -o match.timeline.json
 
 Optional `--options settings.json` accepts `title`, `offset` (ms), `sampleHz`, `pitch` (metres), teams `a` and `b`, and `calibration` with `mode: "fixed"`, a matching convex image quadrilateral and source-time `start` / `end` (ms). Optional calibration field `pitch` supplies corresponding world anchors. Without it, the four world anchors are the corners in order.
 
+### AirLLM local inference (large models on 6 GB VRAM)
+
+`FOOTBALL_LLM_PROVIDER=airllm` enables AirLLM (https://github.com/lyogavin/airllm) as a local, layer-streamed LLM provider for the Coach reports. AirLLM keeps no model weights resident in VRAM between tokens: it streams one layer at a time from SSD/disk to the GPU, so a 6 GB card can load models far larger than its VRAM (for example a 70B model in ~4 GB of VRAM). The trade-off is latency: every token reads the full split model from disk, so expect seconds per token. AirLLM is suited to offline coaching reports and one-off analysis, not interactive chat.
+
+Install it in the Football Studio environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install airllm
+```
+
+Then configure the model and start the server:
+
+```powershell
+$env:FOOTBALL_LLM_PROVIDER = "airllm"
+$env:FOOTBALL_AIRLLM_MODEL = "Qwen/Qwen3-4B-Instruct"   # or any Hugging Face model ID
+$env:FOOTBALL_AIRLLM_COMPRESSION = "4bit"              # optional: 4bit or 8bit block-wise compression
+$env:FOOTBALL_AIRLLM_SHARD_PATH = "D:\data\airllm-shards"  # optional: fast NVMe directory for layer shards
+$env:FOOTBALL_AIRLLM_PREFETCHING = "true"
+.\.venv\Scripts\python.exe -m uvicorn backend.server:app --host 127.0.0.1 --port 8000
+```
+
+AirLLM requires PyTorch with CUDA (already installed), ~16 GB of system RAM, and roughly twice the model's weight size in free SSD space (original checkpoint + layer shards). Use `FOOTBALL_AIRLLM_DELETE_ORIGINAL` is not supported; manage the Hugging Face cache manually. `GET /api/health` reports `"llm_provider": "airllm"` and `"airllm_model"` when AirLLM is active.
+
+#### AirLLM vs llama.cpp
+
+| | llama.cpp (default, port 8081) | AirLLM (optional) |
+|---|---|---|
+| Delivery | OpenAI-compatible HTTP server, separate process | Python library, in-process |
+| VRAM strategy | Quantized GGUF weights in RAM, selected layers offloaded to GPU | All weights on SSD, one layer streamed to GPU at a time |
+| Speed | RAM-resident weights; ~3–10x faster than AirLLM for interactive use | Disk-bound; seconds per token |
+| Model size that fits | Limited by RAM + GPU offload | Limited by SSD; layer size, not total size |
+| Best for | Interactive coaching, chat, iteration | Offline reports, models too large for any other local path |
+
+Both approaches keep weights out of native VRAM when they don't fit; llama.cpp offloads to system RAM, AirLLM offloads to disk. On this 6 GB Quadro RTX 3000 server, llama.cpp remains the recommended provider for interactive use. AirLLM is an escape hatch for models that cannot run any other way locally.
+
 ## Current implementation boundary
 
 The synchronized player, manual tactical editor, keyframe motion, JSON import/export, WebVTT/SRT sidecar export, on-demand segmented HLS playback, player reports, optional Basic authentication, local CPU analysis workflow, CUDA/YOLO adapter and server-side Veo follow-cam download workflow are implemented. Persistent jobs, resumable local uploads, cancellation/retry, retention cleanup, sampled source identity, request/storage limits, provider egress checks and an append-only audit log are implemented. The application does not yet deliver validated automatic calibration on moving Veo Follow Cam, automatic tactical judgment and event classification, reliable jersey re-identification, or automatically reconstructed 3D ball travel. The optional YOLO adapter requires separate weights and field validation. Private Veo matches that require a browser login are not fetched; use a public/share link or an authorized export. Multi-match accuracy, full-match scale, GPU throughput, browser automation coverage and multi-tenant deployment have not been verified. This is a runnable local build, with the supplied sample used only for regression.

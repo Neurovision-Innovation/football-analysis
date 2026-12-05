@@ -48,6 +48,66 @@ class ServerTests(unittest.TestCase):
         })
         return create_app(settings, analyzer=analyzer)
 
+    def test_calibration_suggest_accepts_a_frame_and_reports_low_confidence(self):
+        import base64
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                canvas = np.full((120, 160, 3), 30, dtype=np.uint8)
+                ok, encoded = cv2.imencode(".png", canvas)
+                self.assertTrue(ok)
+                response = client.post("/api/calibration/suggest", json={
+                    "image": "data:image/png;base64," + base64.b64encode(encoded).decode(),
+                    "pitch": [105, 68],
+                })
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(body["method"], "none")
+                self.assertEqual(body["confidence"], 0.0)
+                self.assertIsNone(body["corners"])
+                self.assertTrue(body["warnings"])
+
+    def test_calibration_suggest_rejects_a_bad_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/calibration/suggest", json={
+                    "image": "not-a-data-url", "pitch": [105, 68]})
+                self.assertEqual(response.status_code, 422)
+
+    def test_local_import_accepts_footage_inside_the_data_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            data = Path(app.state.settings.data_dir)
+            source = data / "match.mp4"
+            source.write_bytes(b"local-footage")
+            with TestClient(app) as client:
+                response = client.post("/api/jobs/local", json={
+                    "path": "match.mp4", "options": {"title": "Local match"}})
+                self.assertEqual(response.status_code, 202)
+                job = wait_for(client, response.json()["id"], {"done"})
+                self.assertEqual(job["state"], "done")
+                stored = client.get(f"/api/jobs/{job['id']}/source")
+                self.assertEqual(stored.status_code, 200)
+                self.assertEqual(stored.content, b"local-footage")
+                timeline = client.get(f"/api/jobs/{job['id']}/timeline")
+                self.assertEqual(timeline.status_code, 200)
+
+    def test_local_import_rejects_paths_outside_the_data_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/jobs/local", json={
+                    "path": "../outside.mp4", "options": {}})
+                self.assertEqual(response.status_code, 403)
+
+    def test_local_import_rejects_a_missing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/jobs/local", json={
+                    "path": "missing.mp4", "options": {}})
+                self.assertEqual(response.status_code, 404)
+
     def test_health_reports_the_local_boundary(self):
         with tempfile.TemporaryDirectory() as directory:
             with TestClient(self.app(directory)) as client:
@@ -55,6 +115,22 @@ class ServerTests(unittest.TestCase):
                 self.assertTrue(body["ok"])
                 self.assertIn("storage", body)
                 self.assertEqual(body["limits"]["max_pending"], 3)
+
+    def test_health_reports_llm_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory, FOOTBALL_LLM_PROVIDER="airllm",
+                           FOOTBALL_AIRLLM_MODEL="Qwen/Qwen3-4B-Instruct")
+            with TestClient(app) as client:
+                body = client.get("/api/health").json()
+                self.assertEqual(body["llm_provider"], "airllm")
+                self.assertEqual(body["airllm_model"], "Qwen/Qwen3-4B-Instruct")
+
+    def test_health_reports_http_proxy_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                body = client.get("/api/health").json()
+                self.assertEqual(body["llm_provider"], "http-proxy")
+                self.assertIsNone(body["airllm_model"])
 
     def test_veo_job_downloads_a_source_and_runs_the_analyzer(self):
         def fake_download(url, target, *, limit, report, should_cancel):

@@ -115,6 +115,41 @@ a real response:
 This verifies the local OpenAI-compatible transport; it does not verify football
 reasoning quality.
 
+## AirLLM provider (investigated, not model-tested)
+
+AirLLM (lyogavin/airllm, v4.0.1) was investigated for running large LLMs on the
+6 GB Quadro RTX 3000 Windows server. AirLLM streams one model layer at a time
+from SSD to GPU, keeping no weights resident between tokens. A `backend/airllm_provider.py`
+module was implemented and wired behind `FOOTBALL_LLM_PROVIDER=airllm`. It is
+gated behind the setting, lazily imports `airllm`, fails loudly without CUDA or
+without the package, and is tested with mocks (no model is downloaded).
+
+Verified:
+- `pip install airllm` is the installation step; `airllm` requires PyTorch with CUDA.
+- The provider module raises `ProviderError` with a clear message when `airllm`
+  is not installed, when CUDA is unavailable, or when `FOOTBALL_AIRLLM_MODEL`
+  is not set.
+- `list_models()` and `generate()` are exercised through mocked `AirLLMProvider`.
+- `Settings` validates `FOOTBALL_LLM_PROVIDER`, `FOOTBALL_AIRLLM_COMPRESSION`
+  (`4bit`/`8bit`/unset) and `FOOTBALL_AIRLLM_SHARD_PATH` (existing directory).
+- `/api/health` reports `"llm_provider"` and `"airllm_model"`.
+
+Not verified:
+- No model was downloaded through AirLLM; end-to-end generation latency was not
+  measured. Based on published reports, expect seconds per token on NVMe SSD
+  (disk-bound), making AirLLM suitable for offline coaching reports, not interactive
+  chat.
+- `airllm` was not installed in this environment (avoiding a large dependency
+  pull); the import path is tested by mocking.
+
+Correlation with llama.cpp: both run models beyond native VRAM limits. llama.cpp
+keeps quantized weights in system RAM and offloads selected layers to GPU
+(~3–10x faster, RAM-resident). AirLLM keeps all weights on SSD and streams one
+layer at a time to GPU (slower, but limited by SSD and layer size, not total
+model size). llama.cpp at `http://127.0.0.1:8081/v1` remains the recommended
+provider for interactive use on this 6 GB server; AirLLM is an escape hatch for
+models that cannot run any other way locally.
+
 ## Veo source workflow
 
 A public Veo match URL was accepted by the GUI, **Generate timeline** issued

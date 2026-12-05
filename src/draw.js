@@ -1,4 +1,4 @@
-import {activeCues,frameAt,geometryAt,KINDS,point} from './timeline.js';
+import {activeCues,frameAt,geometryAt,layerAllows,KINDS,point} from './timeline.js';
 
 function setup(canvas) {
   const size = canvas.getBoundingClientRect();
@@ -72,7 +72,7 @@ function arrow(ctx,a,b,color) {
   ctx.fill();
 }
 
-function pitch(ctx,tx,size,footprint) {
+function pitch(ctx,tx,size,footprint,layers) {
   const [length,width] = size;
   ctx.fillStyle = '#152d28';
   ctx.fillRect(tx.x,tx.y,tx.w,tx.h);
@@ -84,16 +84,34 @@ function pitch(ctx,tx,size,footprint) {
     ctx.lineWidth=1.2;
     ctx.stroke();
   }
+  if (layers?.areas) {
+    ctx.fillStyle='rgba(120,180,150,.07)';
+    for (const third of [[0,length/3],[length/3,length*2/3],[length*2/3,length]]) {
+      const [a,b]=third;
+      ctx.fillRect(tx.project([a,0])[0],tx.y,(b-a)*tx.scale,tx.h);
+    }
+  }
   ctx.strokeStyle='#aacabe'; ctx.lineWidth=1;
-  ctx.strokeRect(tx.x,tx.y,tx.w,tx.h);
-  path(ctx,[[length/2,0],[length/2,width]].map(tx.project));ctx.stroke();
-  const [cx,cy] = tx.project([length/2,width/2]);
-  dot(ctx,cx,cy,Math.min(9.15, width*.22)*tx.scale,'transparent','#aacabe',1);
-  dot(ctx,cx,cy,1.8,'#aacabe','#aacabe',1);
-  for (const end of [0,length]) for (const [depth,half] of [[16.5,20.16],[5.5,9.16]]) {
-    const d=Math.min(depth,length*.2), h=Math.min(half,width*.43);
-    const [x,y]=tx.project([end ? end-d : 0,width/2-h]);
-    ctx.strokeRect(x,y,d*tx.scale,h*2*tx.scale);
+  if (layers?.lines !== false) {
+    ctx.strokeRect(tx.x,tx.y,tx.w,tx.h);
+    path(ctx,[[length/2,0],[length/2,width]].map(tx.project));ctx.stroke();
+    const [cx,cy] = tx.project([length/2,width/2]);
+    dot(ctx,cx,cy,Math.min(9.15, width*.22)*tx.scale,'transparent','#aacabe',1);
+    dot(ctx,cx,cy,1.8,'#aacabe','#aacabe',1);
+    for (const end of [0,length]) for (const [depth,half] of [[16.5,20.16],[5.5,9.16]]) {
+      const d=Math.min(depth,length*.2), h=Math.min(half,width*.43);
+      const [x,y]=tx.project([end ? end-d : 0,width/2-h]);
+      ctx.strokeRect(x,y,d*tx.scale,h*2*tx.scale);
+    }
+  }
+  if (layers?.goals) {
+    ctx.strokeStyle='#e6f4f8';
+    ctx.lineWidth=2.2;
+    for (const end of [0,length]) {
+      const depth=Math.min(2,length*.05), half=Math.min(3.66,width*.06);
+      const [x,y]=tx.project([end ? end-depth : 0,width/2-half]);
+      ctx.strokeRect(x,y,depth*tx.scale,half*2*tx.scale);
+    }
   }
 }
 
@@ -124,8 +142,14 @@ function actors(ctx,data,frame,tx,view,layers) {
     if (!point(player[key]) || ['occluded','off_camera'].includes(player.status)) continue;
     const entity=data.actors[id];
     if (!entity) continue;
+    if (entity.role==='referee' && layers?.referee===false) continue;
     const team=data.teams.find(t=>t.id===entity.team);
     const fill=team?.color || '#64748b';
+    // Formation-role based ring color
+    const roleRings={
+      goalkeeper:'#8bd3ff',defender:'#ff96ae',pivot:'#f4c578',
+      midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'};
+    const ring=roleRings[entity.formation_role??entity.role] ?? '#edf6ff';
     const [x,y]=tx.project(player[key]);
     let dx=x,dy=y;
     for (const [ox,oy] of [[0,0],[-20,0],[20,0],[0,-19],[0,19],[24,-18],[-24,18],[-29,-16],[29,16]]) {
@@ -135,7 +159,7 @@ function actors(ctx,data,frame,tx,view,layers) {
     }
     placed.push([dx,dy]);
     if (dx!==x || dy!==y) {path(ctx,[[x,y],[dx,dy]]);ctx.strokeStyle='#c2dfd7';ctx.lineWidth=1;ctx.stroke();}
-    dot(ctx,dx,dy,radius,fill,'#edf6ff',1.5);
+    dot(ctx,dx,dy,radius,fill,ring,1.5);
     ctx.fillStyle = parseInt(fill.slice(1,3),16) + parseInt(fill.slice(3,5),16) > 250 ? '#111923':'#ffffff';
     ctx.textAlign='center';ctx.textBaseline='middle';
     ctx.font=(view==='radar'?'700 11px':'750 9px')+' system-ui';
@@ -145,6 +169,115 @@ function actors(ctx,data,frame,tx,view,layers) {
   }
 }
 
+function eventMark(ctx,kind,x,y,color,label) {
+  ctx.save();
+  ctx.translate(x,y);
+  switch(kind) {
+    case 'goal':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(-12,-12);ctx.lineTo(12,12);ctx.moveTo(-12,12);ctx.lineTo(12,-12);ctx.stroke();
+      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,8,0,Math.PI*2);ctx.fill();
+      break;
+    case 'corner_kick':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(0,-14);ctx.lineTo(0,14);ctx.moveTo(-14,0);ctx.lineTo(14,0);ctx.stroke();
+      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,6,0,Math.PI*2);ctx.fill();
+      break;
+    case 'penalty':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.arc(0,0,10,0,Math.PI*2);ctx.stroke();
+      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,4,0,Math.PI*2);ctx.fill();
+      break;
+    case 'free_kick':
+      ctx.strokeStyle=color;ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(0,0,8,0,Math.PI*2);ctx.stroke();
+      for (let i=-1;i<=1;i+=2) {ctx.beginPath();ctx.moveTo(i*14,-8);ctx.lineTo(i*14,8);ctx.stroke();}
+      break;
+    case 'kick_off':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.arc(0,0,10,0,Math.PI*2);ctx.stroke();
+      ctx.fillStyle='#ffd700';ctx.beginPath();ctx.arc(0,0,4,0,Math.PI*2);ctx.fill();
+      break;
+    case 'offside':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(-12,0);ctx.lineTo(12,0);ctx.moveTo(0,-8);ctx.lineTo(0,8);ctx.stroke();
+      break;
+    case 'hand_ball':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(-8,-8);ctx.lineTo(8,8);ctx.moveTo(-8,8);ctx.lineTo(8,-8);ctx.stroke();
+      break;
+    case 'ball_out':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(-10,-10);ctx.lineTo(10,10);ctx.moveTo(-10,10);ctx.lineTo(10,-10);ctx.stroke();
+      break;
+    case 'fault':
+      ctx.strokeStyle=color;ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(0,-12);ctx.lineTo(0,12);ctx.moveTo(-6,4);ctx.lineTo(6,4);ctx.stroke();
+      break;
+    default:
+      ctx.fillStyle=color;ctx.beginPath();ctx.arc(0,0,7,0,Math.PI*2);ctx.fill();
+  }
+  if (label) {ctx.fillStyle='#000';ctx.font='700 10px system-ui';ctx.textAlign='center';ctx.textBaseline='bottom';ctx.fillText(label,0,16);}
+  ctx.restore();
+}
+
+function renderEvents(ctx,segment,t,tx,layers) {
+  if (layers.events === false) return;
+  const evts=segment.events??[];
+  for (const ev of evts) {
+    if (ev.start <= t && t < ev.end) {
+      const pts=ev.pitch??[];
+      if (pts.length) {
+        const [x,y]=tx.project(pts[0]);
+        const colors={goal:'#ffd700',corner_kick:'#ffd700',penalty:'#ff6b6b',free_kick:'#4ecdc4',
+          kick_off:'#4ecdc4',offside:'#ff6b6b',hand_ball:'#ff6b6b',ball_out:'#95a5a6',fault:'#e74c3c'};
+        eventMark(ctx,ev.kind,x,y,colors[ev.kind]??'#95a5a6',ev.label.slice(0,20));
+      }
+    }
+  }
+}
+
+function renderFormations(ctx,segment,t,tx,layers) {
+  if (layers.formations === false) return;
+  const fms=segment.formations??[];
+  const colors={defense_block:'#ff96ae33',attacking_block:'#83edab33',midfield_block:'#8eafff33'};
+  for (const fm of fms) {
+    if (fm.start <= t && t < fm.end) {
+      const positions=fm.pitch_positions??{};
+      const pts=Object.values(positions).filter(point);
+      if (pts.length>=3) {
+        ctx.fillStyle=colors[fm.kind]??'#95a5a633';
+        ctx.beginPath();
+        pts.forEach((p,i)=>i===0?ctx.moveTo(...tx.project(p)):ctx.lineTo(...tx.project(p)));
+        ctx.closePath();ctx.fill();
+        ctx.strokeStyle=colors[fm.kind]??'#95a5a6';ctx.lineWidth=1;ctx.stroke();
+      }
+    }
+  }
+}
+
+function renderTactics(ctx,segment,t,tx,layers) {
+  if (layers.tactics === false) return;
+  const tacs=segment.tactics??[];
+  for (const tac of tacs) {
+    if (tac.start <= t && t < tac.end) {
+      const positions=tac.pitch_positions??{};
+      const pts=Object.values(positions).filter(point);
+      if (pts.length>=2) {
+        ctx.strokeStyle='#ffd700';ctx.lineWidth=2;ctx.setLineDash([6,4]);
+        ctx.beginPath();
+        pts.forEach((p,i)=>i===0?ctx.moveTo(...tx.project(p)):ctx.lineTo(...tx.project(p)));
+        ctx.stroke();ctx.setLineDash([]);
+      }
+    }
+  }
+}
+
+function formatTime(ms) {
+  const seconds=Math.max(0,ms/1000);
+  return String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(Math.floor(seconds%60)).padStart(2,'0');
+}
+
 export function paint(canvas,data,segment,t,view,layers,preview) {
   const surface=setup(canvas);
   if (!surface) return;
@@ -152,13 +285,18 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   const radar=view==='radar';
   const tx=viewport(w,h,radar?data.pitch:data.source.size,radar?16:0);
   const frame=frameAt(segment.frames,t);
-  if (radar) pitch(ctx,tx,data.pitch,layers.footprint?frame.footprint:null);
+  if (radar) pitch(ctx,tx,data.pitch,frame.footprint,layers);
   ctx.save();
   ctx.beginPath();ctx.rect(tx.x,tx.y,tx.w,tx.h);ctx.clip();
   if (!radar && !layers.video) {ctx.restore();return;}
   const timed = activeCues(segment,t);
-  if (layers.tactics || layers.ball) for (const cue of timed) {
-    if (cue.kind==='phase' || (cue.kind==='ball' ? !layers.ball : !layers.tactics)) continue;
+  if (radar) {
+    renderFormations(ctx,segment,t,tx,layers);
+    renderEvents(ctx,segment,t,tx,layers);
+    renderTactics(ctx,segment,t,tx,layers);
+  }
+  if (layers.annotations !== false) for (const cue of timed) {
+    if (!layerAllows(cue.kind,layers)) continue;
     const coords=geometryAt(cue,t,frame,view);
     if (coords.length) cueMark(ctx,cue,coords.map(tx.project));
   }
@@ -166,10 +304,16 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   const ball=frame.ball?.[radar?'pitch':'image'];
   if (layers.ball && point(ball) && !['off_camera','occluded'].includes(frame.ball.status)) {
     dot(ctx,...tx.project(ball),radar?6:5,'#fff','#152030',2);
+    if (layers.speeds && Number.isFinite(frame.ball.speed)) pill(ctx,frame.ball.speed.toFixed(1)+' km/h',
+      Math.max(tx.x+28,Math.min(tx.x+tx.w-28,tx.project(ball)[0])),Math.min(tx.y+tx.h-9,tx.project(ball)[1]+9),'#eef5fb',10);
+  }
+  if (layers.metadata) {
+    pill(ctx,(data.title?data.title.slice(0,60)+' · ':'')+formatTime(t),
+      tx.x+72,tx.y+14,'#dfe7f5',10);
   }
   if (layers.tactics && !radar) {
-    const captions = timed.filter(cue => cue.label && (
-      cue.kind==='phase' || (cue.kind==='tag' && !cue.geometry && !cue.keyframes)
+    const captions = timed.filter(cue => cue.label && layerAllows(cue.kind,layers) && (
+      cue.kind==='phase' || cue.kind==='description' || (cue.kind==='tag' && !cue.geometry && !cue.keyframes)
     )).slice(-2);
     captions.forEach((cue, i) => pill(ctx,cue.label.slice(0,60),tx.x+tx.w/2,tx.y+14+i*20,
       KINDS[cue.kind][1],11));

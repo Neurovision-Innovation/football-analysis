@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
 import unittest
+from unittest.mock import patch
 
 from backend.llm import Provider, ProviderError, ReportRequest, list_models, write_report
 
@@ -95,5 +96,57 @@ class ProviderTests(unittest.TestCase):
             list_models(Provider(base_url="http://user:pass@127.0.0.1:8080/v1"))
 
 
+class AirLLMProviderTests(unittest.TestCase):
+    """AirLLM is mocked; no model is downloaded and no network is used."""
+
+    def _airllm_settings(self):
+        return patch.dict("os.environ", {
+            "FOOTBALL_LLM_PROVIDER": "airllm",
+            "FOOTBALL_AIRLLM_MODEL": "Qwen/Qwen3-4B-Instruct",
+            "FOOTBALL_AIRLLM_COMPRESSION": "4bit",
+        }, clear=False)
+
+    def test_list_models_uses_airllm_provider(self):
+        with self._airllm_settings(), \
+                patch("backend.llm._airllm_provider") as mock_provider:
+            mock_provider.return_value.list_models.return_value = [
+                {"id": "Qwen/Qwen3-4B-Instruct", "status": "loaded"}]
+            result = list_models(Provider(base_url="http://ignored/v1", api_key=""))
+        self.assertEqual(result, [{"id": "Qwen/Qwen3-4B-Instruct", "status": "loaded"}])
+        mock_provider.assert_called_once()
+
+    def test_write_report_uses_airllm_generate(self):
+        with self._airllm_settings(), \
+                patch("backend.llm._airllm_provider") as mock_provider:
+            mock_provider.return_value.generate.return_value = json.dumps({
+                "summary": "AirLLM report", "findings": [], "limitations": [],
+            })
+            result = write_report(ReportRequest(
+                provider=Provider(base_url="http://ignored/v1"),
+                model="Qwen/Qwen3-4B-Instruct",
+                prompt="Summarize",
+                description="Test source",
+                evidence=[{"id": "e1", "detail": "Pass option", "start_ms": 1500}],
+            ))
+        self.assertEqual(result["summary"], "AirLLM report")
+        mock_provider.return_value.generate.assert_called_once()
+        args, kwargs = mock_provider.return_value.generate.call_args
+        self.assertIn("Pass option", args[0])
+        self.assertEqual(kwargs["max_new_tokens"], 2400)
+
+    def test_airllm_generate_failure_is_a_provider_error(self):
+        with self._airllm_settings(), \
+                patch("backend.llm._airllm_provider") as mock_provider:
+            mock_provider.return_value.generate.side_effect = RuntimeError("disk full")
+            with self.assertRaisesRegex(ProviderError, "disk full"):
+                write_report(ReportRequest(
+                    provider=Provider(base_url="http://ignored/v1"),
+                    model="Qwen/Qwen3-4B-Instruct",
+                    prompt="Summarize",
+                    description="Test source",
+                ))
+
+
 if __name__=="__main__":
     unittest.main()
+

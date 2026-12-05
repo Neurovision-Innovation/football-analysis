@@ -53,6 +53,61 @@ class SettingsTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         Settings.from_env(root=root, env={name: "not-a-number"})
 
+    def test_tls_certificate_and_key_are_required_together(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cert = Path(directory) / "server.crt"
+            key = Path(directory) / "server.key"
+            cert.write_text("certificate")
+            key.write_text("key")
+            settings = Settings.from_env(root=Path(directory), env={
+                "FOOTBALL_TLS_CERT": str(cert), "FOOTBALL_TLS_KEY": str(key)})
+            self.assertEqual(settings.tls_cert, cert.resolve())
+            self.assertEqual(settings.tls_key, key.resolve())
+            with self.assertRaises(ValueError):
+                Settings.from_env(root=Path(directory), env={"FOOTBALL_TLS_CERT": str(cert)})
+            with self.assertRaises(ValueError):
+                Settings.from_env(root=Path(directory), env={"FOOTBALL_TLS_KEY": str(key)})
+            with self.assertRaises(ValueError):
+                Settings.from_env(root=Path(directory), env={
+                    "FOOTBALL_TLS_CERT": str(Path(directory) / "missing.crt"),
+                    "FOOTBALL_TLS_KEY": str(key)})
+
+    def test_airllm_provider_requires_a_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                Settings.from_env(root=Path(directory), env={
+                    "FOOTBALL_LLM_PROVIDER": "airllm"})
+
+    def test_airllm_provider_rejects_bad_compression(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                Settings.from_env(root=Path(directory), env={
+                    "FOOTBALL_LLM_PROVIDER": "airllm",
+                    "FOOTBALL_AIRLLM_MODEL": "Qwen/Qwen3-4B-Instruct",
+                    "FOOTBALL_AIRLLM_COMPRESSION": "16bit"})
+
+    def test_airllm_provider_accepts_valid_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings.from_env(root=Path(directory), env={
+                "FOOTBALL_LLM_PROVIDER": "airllm",
+                "FOOTBALL_AIRLLM_MODEL": "Qwen/Qwen3-4B-Instruct",
+                "FOOTBALL_AIRLLM_COMPRESSION": "4bit",
+                "FOOTBALL_AIRLLM_PREFETCHING": "true",
+            })
+            self.assertEqual(settings.llm_provider, "airllm")
+            self.assertEqual(settings.airllm_model, "Qwen/Qwen3-4B-Instruct")
+            self.assertEqual(settings.airllm_compression, "4bit")
+            self.assertTrue(settings.airllm_prefetching)
+
+    def test_airllm_shard_path_must_be_an_existing_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                Settings.from_env(root=Path(directory), env={
+                    "FOOTBALL_LLM_PROVIDER": "airllm",
+                    "FOOTBALL_AIRLLM_MODEL": "Qwen/Qwen3-4B-Instruct",
+                    "FOOTBALL_AIRLLM_SHARD_PATH": str(Path(directory) / "missing-shards"),
+                })
+
     def test_chunk_cannot_exceed_upload_limit(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):

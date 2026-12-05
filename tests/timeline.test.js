@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {activeCues,emptyTimeline,frameAt,geometryAt,importTimeline,mediaTime,sourceTime,validate} from '../src/timeline.js';
+import {activeCues,emptyTimeline,frameAt,geometryAt,importTimeline,layerAllows,mediaTime,sourceTime,validate} from '../src/timeline.js';
 
 test('public demo validates and includes timed tactics and ball observations',async()=>{
   const data=importTimeline(JSON.parse(await readFile(new URL('./fixtures/synthetic.json',import.meta.url))));
@@ -75,6 +75,65 @@ test('source identity metadata is validated when present',()=>{
   assert.throws(()=>validate(data),/fingerprint/);
   data.source.sha256='not-a-digest';
   assert.throws(()=>validate(data),/digest/);
+});
+
+test('marks, lines, areas and descriptions validate and follow layer rules',()=>{
+  const data=emptyTimeline('Layers',[1280,720],1000);
+  const s=data.segments[0];
+  s.cues=[
+    {id:'m',kind:'mark',label:'Goal mouth',start:100,end:300,geometry:{pitch:[[6,34]]}},
+    {id:'l',kind:'line',label:'Run',start:300,end:500,geometry:{pitch:[[20,20],[40,30]]}},
+    {id:'a',kind:'area',label:'Press zone',start:500,end:700,geometry:{pitch:[[10,10],[40,10],[40,40],[10,40]]}},
+    {id:'d',kind:'description',label:'Set piece',start:700,end:900},
+  ];
+  validate(data);
+  const layers={annotations:true,marks:true,tags:true,lines:true,areas:true,tactics:true,ball:true};
+  assert.equal(layerAllows('mark',layers),true);
+  assert.equal(layerAllows('line',layers),true);
+  assert.equal(layerAllows('area',layers),true);
+  assert.equal(layerAllows('description',layers),true);
+  assert.equal(layerAllows('mark',{...layers,marks:false}),false);
+  assert.equal(layerAllows('line',{...layers,lines:false}),false);
+  assert.equal(layerAllows('area',{...layers,areas:false}),false);
+  assert.equal(layerAllows('attack',{...layers,annotations:false}),false);
+  assert.equal(layerAllows('ball',{...layers,ball:false}),false);
+  assert.equal(layerAllows('event',{...layers,events:false}),false);
+  assert.equal(layerAllows('formation',{...layers,formations:false}),false);
+  assert.equal(layerAllows('transition',{...layers,tactics:false}),false);
+});
+
+test('events formations and tactics validate in segments',()=>{
+  const data=emptyTimeline('Tactics',[1280,720],1000);
+  data.actors.p1={label:'P1',team:'a',role:'attacker',formation_role:'attacker'};
+  const s=data.segments[0];
+  s.events=[
+    {id:'ev1',kind:'goal',label:'Goal',start:100,end:200,actors:['p1'],pitch:[[104,34]],image:[[980,340]],note:'Ball in goal.'},
+    {id:'ev2',kind:'ball_out',label:'Ball out',start:300,end:350,actors:[],pitch:[[110,50]],image:[[]],note:'Out of bounds.'},
+  ];
+  s.formations=[
+    {id:'fm1',kind:'defense_block',label:'Defense Block',start:0,end:500,actors:[],pitch_positions:{}},
+    {id:'fm2',kind:'attacking_block',label:'Attacking Block',start:500,end:1000,actors:[],pitch_positions:{}},
+  ];
+  s.tactics=[
+    {id:'tc1',kind:'transition',label:'Defense to Attack',start:500,end:550,from_block:'defense_block',to_block:'attacking_block',actors:[],pitch_positions:{},note:'Team pushed forward.'},
+  ];
+  validate(data);
+  assert.equal(layerAllows('event',{events:true}),true);
+  assert.equal(layerAllows('formation',{formations:true}),true);
+  assert.equal(layerAllows('transition',{tactics:true}),true);
+  // Reject invalid event kind
+  s.events.push({id:'ev3',kind:'invalid_event',label:'Bad',start:600,end:700});
+  assert.throws(()=>validate(data),/Invalid event/);
+});
+
+test('radar interpolates across a 2 Hz sample gap',()=>{
+  const frames=[
+    {t:0,shot:0,players:{p1:{pitch:[2,2],image:[20,20]}},ball:{pitch:[3,3],image:[30,30]}},
+    {t:500,shot:0,players:{p1:{pitch:[4,4],image:[40,40]}},ball:{pitch:[5,5],image:[50,50]}},
+  ];
+  const at=frameAt(frames,250);
+  assert.deepEqual(at.players.p1.pitch,[3,3]);
+  assert.deepEqual(at.ball.pitch,[4,4]);
 });
 
 test('rejects invalid keyframes, track references and cue timing',()=>{

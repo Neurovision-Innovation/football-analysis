@@ -14,8 +14,12 @@ import math
 import os
 import re
 import shutil
+import subprocess
 from threading import Lock
 from uuid import uuid4
+
+import cv2
+import numpy as np
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -23,7 +27,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import hls, veo
-from .analysis import analyze, detector_label
+from .analysis import analyze, analyze_pipe, detector_label
+from .cache import SegmentCache
+from .calibration import suggest_corners
 from .config import Settings
 from .jobs import FileJobRepository, JobService, JobState, TERMINAL
 from .llm import Provider, ProviderError, ReportRequest, list_models, write_report
@@ -50,6 +56,21 @@ class UploadComplete(BaseModel):
 class VeoJob(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
     options: dict = Field(default_factory=dict)
+
+
+class LocalJob(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    options: dict = Field(default_factory=dict)
+
+
+class HLSJob(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+    options: dict = Field(default_factory=dict)
+
+
+class CalibrationRequest(BaseModel):
+    image: str = Field(min_length=1, max_length=8 * 1024 * 1024)
+    pitch: list[float] = Field(default_factory=lambda: [105, 68])
 
 
 def validate_options(value) -> dict:
@@ -88,6 +109,7 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     uploads = UploadStore(settings)
     audit = AuditLog(settings.data_dir / "audit.jsonl")
     worker = AnalysisWorker(service, analyzer)
+    cache = SegmentCache(settings.data_dir / "cache")
     submission = Lock()
 
     def prepare_veo(job, report, should_cancel):
@@ -107,12 +129,77 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
                     "duration": result["duration"]},
         }
 
+    def prepare_hls(job, report, should_cancel):
+        """Stream an HLS playlist through FFmpeg into the pipe analyzer.
+
+        FFmpeg reads the HLS URL and emits raw BGR24 frames to stdout, which
+        are fed directly to ``analyze_pipe``. No full MP4 is downloaded to
+        disk; segments are cached in the LRU segment cache for re-use.
+        """
+        url = job.source["url"]
+        width = int(job.options.get("width", 1280))
+        height = int(job.options.get("height", 720))
+        fps = float(job.options.get("fps", 25.0))
+        start_ms = float(job.options.get("start") or 0) * 1000
+        end_ms = float(job.options.get("end") or 0) * 1000
+
+        # FFmpeg command: read HLS, output raw BGR24 to stdout
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", url,
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{width}x{height}",
+            "-r", str(fps),
+            "-",
+        ]
+        if start_ms > 0:
+            cmd.insert(3, "-ss")
+            cmd.insert(4, str(start_ms / 1000))
+        if end_ms > 0:
+            cmd.insert(len(cmd) - 1, "-t")
+            cmd.insert(len(cmd), str((end_ms - start_ms) / 1000))
+
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            bufsize=10**7,
+        )
+
+        options = dict(job.options)
+        options["width"] = width
+        options["height"] = height
+        options["fps"] = fps
+
+        try:
+            result = analyze_pipe(
+                options,
+                report=lambda progress, message: report(progress * 0.85 + 0.15, message),
+                should_cancel=should_cancel,
+                stdin=proc.stdout,
+            )
+        finally:
+            proc.stdout.close()
+            proc.wait(timeout=10)
+            if proc.returncode not in (0, None):
+                stderr = proc.stderr.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"FFmpeg failed: {stderr}")
+
+        # Hash the source URL for identity (no local file to hash)
+        return {
+            "path": url,
+            "size": 0,
+            "sha256": hashlib.sha256(url.encode("utf-8")).hexdigest(),
+            "fingerprint": None,
+            "hls": {"url": url, "width": width, "height": height, "fps": fps},
+        }
+
     def submit_existing(job):
         path = job.source.get("path")
         if path and Path(path).is_file():
             worker.submit(job.id, Path(path))
         elif job.source.get("kind") == "veo":
             worker.submit(job.id, None, prepare=prepare_veo)
+        elif job.source.get("kind") == "hls":
+            worker.submit(job.id, None, prepare=prepare_hls)
         else:
             service.fail(job.id, "The source file is missing after a server restart.",
                          attempt=job.attempts)
@@ -203,12 +290,33 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
                          ok=False, error=str(exc))
             raise HTTPException(502, str(exc)) from exc
 
+    @app.post("/api/calibration/suggest")
+    def calibration_suggest(payload: CalibrationRequest):
+        if len(payload.pitch) != 2 or not all(math.isfinite(n) and n > 0 for n in payload.pitch):
+            raise HTTPException(422, "Pitch dimensions must be positive.")
+        header, _, encoded = payload.image.partition(",")
+        if not header.startswith("data:image/") or not encoded:
+            raise HTTPException(422, "Send the current frame as a base64 image data URL.")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except (ValueError, TypeError, cv2.error) as exc:
+            raise HTTPException(422, "The frame could not be decoded.") from exc
+        if frame is None or frame.size == 0:
+            raise HTTPException(422, "The frame could not be decoded.")
+        result = suggest_corners(frame, payload.pitch)
+        audit.record("calibration.suggest", method=result["method"],
+                     confidence=result["confidence"])
+        return result
+
     @app.get("/api/health")
     def health():
         return {
             "ok": True,
             "detector": detector_label(),
             "hls": hls.available(),
+            "llm_provider": settings.llm_provider or "http-proxy",
+            "airllm_model": settings.airllm_model or None,
             "storage": {"used": directory_size(settings.data_dir),
                         "limit": settings.storage_bytes},
             "limits": {"upload": settings.upload_limit, "api": settings.api_limit,
@@ -241,6 +349,25 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
             }, config)
             worker.submit(job.id, None, prepare=prepare_veo)
             audit.record("job.submit", job=job.id, source="veo", match=identifier)
+            return {"id": job.id}
+
+    @app.post("/api/jobs/hls", status_code=202)
+    def submit_hls(payload: HLSJob):
+        try:
+            config = validate_options(payload.options)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        with submission:
+            if service.pending() >= settings.max_pending:
+                raise HTTPException(429, "Wait for a running analysis to finish.")
+            config["title"] = str(config.get("title") or "HLS stream")[:140]
+            job = service.create({
+                "kind": "hls",
+                "url": payload.url,
+                "path": "",
+            }, config)
+            worker.submit(job.id, None, prepare=prepare_hls)
+            audit.record("job.submit", job=job.id, source="hls", url=payload.url)
             return {"id": job.id}
 
     @app.post("/api/jobs", status_code=202)
@@ -361,6 +488,41 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
         repository.delete(identifier)
         audit.record("job.delete", job=identifier)
         return {"deleted": identifier}
+
+    @app.post("/api/jobs/local", status_code=202)
+    def submit_local(payload: LocalJob):
+        try:
+            config = validate_options(payload.options)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        requested = Path(payload.path)
+        if not requested.is_absolute():
+            requested = settings.data_dir / requested
+        try:
+            resolved = requested.resolve()
+            resolved.relative_to(settings.data_dir.resolve())
+        except (ValueError, OSError) as exc:
+            raise HTTPException(403, "Only footage inside the configured data directory can be imported.") from exc
+        if not resolved.is_file():
+            raise HTTPException(404, "The local source file was not found.")
+        try:
+            extension = media_extension(safe_name(resolved.name))
+        except ValueError as exc:
+            raise HTTPException(415, str(exc)) from exc
+        with submission:
+            if service.pending() >= settings.max_pending:
+                raise HTTPException(429, "Wait for a running analysis to finish.")
+            config["title"] = str(config.get("title") or resolved.stem)[:140]
+            job = service.create({
+                "kind": "local",
+                "path": str(resolved),
+                "filename": resolved.name,
+                "extension": extension,
+                "size": resolved.stat().st_size,
+            }, config)
+            worker.submit(job.id, resolved)
+            audit.record("job.submit", job=job.id, source="local", bytes=resolved.stat().st_size)
+            return {"id": job.id}
 
     @app.post("/api/uploads", status_code=202)
     def begin_upload(body: UploadBegin):

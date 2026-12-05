@@ -46,16 +46,32 @@ export function buildEvidence(data, segment) {
 export default function Coach({data,segment,description,hidden,onSeek,available,frames,onRemoveFrame}) {
   const [kind,setKind]=useState('local'),[base,setBase]=useState(''),[key,setKey]=useState('');
   const [model,setModel]=useState(''),[models,setModels]=useState([]),[prompt,setPrompt]=useState('');
+  const [tactical,setTactical]=useState(false);
   const [state,setState]=useState(''),[busy,setBusy]=useState(false),[report,setReport]=useState(null);
   const chosen=providers[kind];
   const evidence=useMemo(()=>buildEvidence(data,segment),[data,segment]);
+
+  const tacticalPrompt=`Analyze the tactical patterns in this match sequence. Look for:
+- Defensive holes and defensive block problems
+- Attackers failing to create or convert chances
+- Midfield and pivot failing to control the game
+- Winger opportunities and wide-space exploitation
+- Traps and pressing triggers
+- Counter-attacks and ball recovery moments
+- Empty spaces and positional disorganization
+- Formation transitions and game development phases
+- Player speed differentials and their tactical impact
+- Referee positioning and decision-making
+
+Cite specific evidence (events, formations, player tracks) for each finding.`;
+
 
   async function send(resource) {
     setBusy(true);setState(resource==='models'?'Loading models…':'Generating report…');
     if(resource==='models')setModels([]);
     else setReport(null);
     const provider={base_url:base.trim()||chosen.base,api_key:key};
-    const payload=resource==='models'?provider:{provider,model:model.trim(),prompt:prompt.trim(),description,evidence,frames:frames.map(({t,jpeg})=>({t,jpeg}))};
+    const payload=resource==='models'?provider:{provider,model:model.trim(),prompt:tactical?tacticalPrompt:prompt.trim(),description,evidence,frames:frames.map(({t,jpeg})=>({t,jpeg})),tactical};
     try {
       const response=await fetch('/api/llm/'+resource,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
@@ -94,6 +110,10 @@ export default function Coach({data,segment,description,hidden,onSeek,available,
       <label className="field">Analysis prompt<textarea value={prompt} maxLength="6000" disabled={busy}
         placeholder="Which passing options were annotated, and what should we verify in the video?"
         onChange={e=>setPrompt(e.target.value)}/></label>
+      <div className="two">
+        <label><input type="checkbox" checked={tactical} onChange={e=>setTactical(e.target.checked)}/> Tactical analysis</label>
+        {tactical&&<span className="muted">Focus: defensive holes, traps, wingers, midfield, transitions.</span>}
+      </div>
       <p className="muted">{available?'The selected provider receives your prompt, source description and a text evidence summary. API keys stay in this session.':'Start the Football Studio server to use an LLM.'}</p>
       {frames.length>0&&<div>
         <p>Selected frames will be sent to the configured provider when you run the prompt.</p>
@@ -103,7 +123,11 @@ export default function Coach({data,segment,description,hidden,onSeek,available,
           <button type="button" disabled={busy} onClick={()=>onRemoveFrame(frame.id)}>Remove frame</button>
         </li>)}</ul>
       </div>}
-      <button className="primary" disabled={busy||!available||!(base.trim()||chosen.base)||!model.trim()||!prompt.trim()} onClick={()=>send('report')}>{frames.length?'Run prompt with frames':'Run prompt'}</button>
+      <div className="actions">
+        <button disabled={busy||!available||!(base.trim()||chosen.base)||!model.trim()} onClick={()=>send('report')}>
+          {tactical?'Run tactical analysis':'Run prompt'}
+        </button>
+      </div>
       <p role="status">{state}</p>
       {currentReport&&<article className="llm-result"><h3>Coaching response</h3><p>{currentReport.summary}</p>
         {currentReport.findings.length>0&&<ul>{currentReport.findings.map((item,index)=><li key={index}>{item.text}

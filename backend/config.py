@@ -41,6 +41,13 @@ class Settings:
     provider_hosts: frozenset[str] = field(default_factory=frozenset)
     auth_user: str = ""
     auth_password: str = ""
+    tls_cert: Path | None = None
+    tls_key: Path | None = None
+    llm_provider: str = ""
+    airllm_model: str = ""
+    airllm_compression: str | None = None
+    airllm_shard_path: Path | None = None
+    airllm_prefetching: bool = True
 
     def __post_init__(self):
         for name in ("upload_limit", "api_limit", "storage_bytes", "chunk_limit",
@@ -53,6 +60,20 @@ class Settings:
             raise ValueError("Set both FOOTBALL_AUTH_USER and FOOTBALL_AUTH_PASSWORD, or neither.")
         if self.auth_password and len(self.auth_password) < 8:
             raise ValueError("FOOTBALL_AUTH_PASSWORD must contain at least 8 characters.")
+        if bool(self.tls_cert) != bool(self.tls_key):
+            raise ValueError("Set both FOOTBALL_TLS_CERT and FOOTBALL_TLS_KEY, or neither.")
+        if self.tls_cert is not None and not Path(self.tls_cert).is_file():
+            raise ValueError("FOOTBALL_TLS_CERT must be a readable certificate file.")
+        if self.tls_key is not None and not Path(self.tls_key).is_file():
+            raise ValueError("FOOTBALL_TLS_KEY must be a readable private key file.")
+        if self.llm_provider not in {"", "airllm"}:
+            raise ValueError("FOOTBALL_LLM_PROVIDER must be empty or 'airllm'.")
+        if self.llm_provider == "airllm" and not self.airllm_model:
+            raise ValueError("FOOTBALL_AIRLLM_MODEL is required when FOOTBALL_LLM_PROVIDER=airllm.")
+        if self.airllm_compression not in {None, "4bit", "8bit"}:
+            raise ValueError("FOOTBALL_AIRLLM_COMPRESSION must be unset, '4bit', or '8bit'.")
+        if self.airllm_shard_path is not None and not self.airllm_shard_path.is_dir():
+            raise ValueError("FOOTBALL_AIRLLM_SHARD_PATH must be an existing directory.")
 
     @classmethod
     def from_env(cls, root: Path | None = None, env: Mapping[str, str] | None = None) -> "Settings":
@@ -78,4 +99,11 @@ class Settings:
             provider_hosts=hosts,
             auth_user=values.get("FOOTBALL_AUTH_USER", "").strip(),
             auth_password=values.get("FOOTBALL_AUTH_PASSWORD", ""),
+            tls_cert=Path(values["FOOTBALL_TLS_CERT"]) if values.get("FOOTBALL_TLS_CERT", "").strip() else None,
+            tls_key=Path(values["FOOTBALL_TLS_KEY"]) if values.get("FOOTBALL_TLS_KEY", "").strip() else None,
+            llm_provider=values.get("FOOTBALL_LLM_PROVIDER", "").strip(),
+            airllm_model=values.get("FOOTBALL_AIRLLM_MODEL", "").strip(),
+            airllm_compression=values.get("FOOTBALL_AIRLLM_COMPRESSION", "").strip() or None,
+            airllm_shard_path=Path(values["FOOTBALL_AIRLLM_SHARD_PATH"]) if values.get("FOOTBALL_AIRLLM_SHARD_PATH", "").strip() else None,
+            airllm_prefetching=values.get("FOOTBALL_AIRLLM_PREFETCHING", "true").strip().lower() not in {"0", "false", "no", "off"},
         )

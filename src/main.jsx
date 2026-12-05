@@ -10,11 +10,13 @@ import {cuesToSrt,cuesToVtt,downloadText} from './export';
 import {uploadFile} from './uploads';
 import './style.css';
 
-const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true};
+const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true,
+  referee:true,goals:true,areas:true,lines:true,marks:true,tags:true,annotations:true,metadata:true};
 const pointsNeeded={attack:2,defence:2,buildup:2,recovery:2,transition:2,pass:2,lane:2,
-  space:3,hole:3,highlight:1,tag:1,ball:1,phase:0,calibrate:4};
+  space:3,hole:3,highlight:1,tag:1,ball:1,phase:0,calibrate:4,
+  mark:1,line:2,area:3,description:0};
 const initialSetup={teamA:'Team A',teamB:'Team B',colorA:'#101923',colorB:'#f9d45f',length:105,width:68,
-  sampleHz:6,classify:false,calStart:0,calEnd:15};
+  sampleHz:6,classify:false,calStart:0,calEnd:15,start:0,end:''};
 
 function format(ms, precise=false) {
   const value=Math.max(0,ms/1000);
@@ -114,6 +116,7 @@ function Studio() {
   const [hlsUrl,setHlsUrl]=useState(null);
   const [tab,setTab]=useState('source'), [setup,setSetup]=useState(initialSetup);
   const [link,setLink]=useState(''), [inputSource,setInputSource]=useState(null), [mediaUrl,setMediaUrl]=useState(null), [description,setDescription]=useState('');
+  const [localPath,setLocalPath]=useState('');
   const [calibration,setCalibration]=useState(null), [drawing,setDrawing]=useState(null);
   const [selection,setSelection]=useState(null), [editor,setEditor]=useState(null);
   const [detector,setDetector]=useState(null);
@@ -414,14 +417,21 @@ function Studio() {
     }
   }
 
-  async function analyze() {
-    const token=++polling.current;
-    setBusy(true);setRetryable(false);setJobId('');activeJob.current='';
-    setJob(file?'Uploading source…':'Downloading source…');
+  function buildAnalysisOptions() {
     const config={title:data?.title,offset,pitch:[Number(setup.length),Number(setup.width)],
       sampleHz:Number(setup.sampleHz),teams:[
         {id:'a',name:setup.teamA,color:setup.colorA,classify:setup.classify},
         {id:'b',name:setup.teamB,color:setup.colorB,classify:setup.classify}]};
+    if(Number(setup.start)>0) config.start=Number(setup.start);
+    if(Number(setup.end)>0) config.end=Number(setup.end);
+    return config;
+  }
+
+  async function analyze() {
+    const token=++polling.current;
+    setBusy(true);setRetryable(false);setJobId('');activeJob.current='';
+    setJob(file?'Uploading source…':'Downloading source…');
+    const config=buildAnalysisOptions();
     if(calibration) config.calibration={mode:'fixed',image:calibration,start:Number(setup.calStart)*1000,end:Number(setup.calEnd)*1000};
     const controller=new AbortController();uploadAbort.current=controller;
     try {
@@ -508,6 +518,27 @@ function Studio() {
     } catch(e) {setNotice(e.message);}
   }
 
+  async function importLocal() {
+    const token=++polling.current;
+    setBusy(true);setRetryable(false);setJobId('');activeJob.current='';
+    setJob('Importing local footage…');
+    try {
+      const response=await fetch('/api/jobs/local',{method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({path:localPath,options:buildAnalysisOptions()})});
+      const body=await response.json();
+      if(!response.ok) throw new Error(typeof body.detail==='string'?body.detail:'Could not import the local file.');
+      if(token!==polling.current){
+        try { await fetch('/api/jobs/'+body.id+'/cancel',{method:'POST'}); } catch {}
+        return;
+      }
+      activeJob.current=body.id;setJobId(body.id);
+      await pollAnalysis(body.id);
+    } catch(e){
+      if(token===polling.current){setNotice(e.message);setJob('Local import failed.');}
+    } finally{if(token===polling.current)setBusy(false);}
+  }
+
   function updateShirt(id,value) {
     const shirt=value===''?null:Number(value);
     if(shirt!==null && (!Number.isInteger(shirt)||shirt<0||shirt>999))return;
@@ -522,6 +553,44 @@ function Studio() {
       if(v.ended || time>=segment.end)seek(segment.start);
       v.play().catch(e=>setNotice(e.message));
     } else v.pause();
+  }
+
+  async function autoCalibrate() {
+    const v=video.current;
+    if(!v || v.readyState<2 || v.seeking) {
+      setNotice('Wait for a decoded video frame before calibrating.');
+      return;
+    }
+    v.pause();
+    const canvas=document.createElement('canvas');
+    const scale=Math.min(1,1280/v.videoWidth,720/v.videoHeight);
+    canvas.width=Math.max(1,Math.round(v.videoWidth*scale));
+    canvas.height=Math.max(1,Math.round(v.videoHeight*scale));
+    try {
+      canvas.getContext('2d').drawImage(v,0,0,canvas.width,canvas.height);
+      const image=canvas.toDataURL('image/jpeg',.85);
+      setNotice('Looking for pitch lines…');
+      const response=await fetch('/api/calibration/suggest',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({image,pitch:[Number(setup.length),Number(setup.width)]})});
+      const body=await response.json();
+      if(!response.ok) throw new Error(typeof body.detail==='string'?body.detail:'Calibration failed.');
+      if(!body.corners) {
+        setNotice('No usable pitch lines. Mark the four corners manually.'
+          +(body.warnings?' '+body.warnings.join(' '):''));
+        return;
+      }
+      const sx=(data.source?.size?.[0]??v.videoWidth)/canvas.width;
+      const sy=(data.source?.size?.[1]??v.videoHeight)/canvas.height;
+      setCalibration(body.corners.map(([x,y])=>[Math.round(x*sx*100)/100,Math.round(y*sy*100)/100]));
+      const start=Math.round((frameTime.current??time)/1000*1000)/1000;
+      setSetup(s=>({...s,calStart:start,calEnd:Math.min(segment?.end??time,start+15)}));
+      setNotice('Pitch lines detected with confidence '+body.confidence
+        +'. Verify the corners before analysis.'+(body.warnings?' '+body.warnings.join(' '):''));
+    } catch(error) {
+      setNotice(error.name==='SecurityError'
+        ?'This media host restricts frame capture. Attach an authorized local copy.':error.message);
+    }
   }
 
   function captureCoachFrame() {
@@ -611,6 +680,9 @@ function Studio() {
             <a href={inputSource.url} target="_blank" rel="noreferrer">Watch on YouTube</a>
             <p className="muted">Attach an authorized copy of the recording for frame analysis and overlays.</p>
           </div>}
+          <label className="field">Local footage path (inside data/)<input value={localPath}
+            placeholder="veo/community-20240720.mp4" onChange={e=>setLocalPath(e.target.value)}/></label>
+          <div className="actions"><button disabled={!localPath.trim()||busy} onClick={importLocal}>Import local footage</button></div>
           {directSource&&<button onClick={()=>switchTab('review')}>Open video player</button>}
         </div>
       </section>}
@@ -662,14 +734,21 @@ function Studio() {
               {[.25,.5,1,1.5,2].map(n=><option key={n}>{n}</option>)}</select>
             <button onClick={()=>setMuted(!muted)}>{muted?'Unmute':'Mute'}</button>
           </div>
-          <div className="layers">{Object.entries({players:'Players',speeds:'Speeds',tactics:'Tactics',ball:'Ball',footprint:'Camera area'}).map(([k,name])=>
+          <div className="layers">{Object.entries({players:'Players',speeds:'Speeds',tactics:'Tactics',ball:'Ball',
+            footprint:'Camera area',referee:'Referee',goals:'Goals',areas:'Areas',lines:'Lines',
+            marks:'Marks',tags:'Tags',annotations:'Annotations',metadata:'Metadata'}).map(([k,name])=>
             <label key={k}><input type="checkbox" checked={layers[k]} onChange={e=>setLayers({...layers,[k]:e.target.checked})}/>{name}</label>)}</div>
         </section>
         <div className="workspace">
           <section className="card list"><div className="panel-title"><h2>Sequences</h2></div>
             {data.segments.map(s=><button key={s.id} aria-current={s===segment} onClick={()=>pickSegment(s)}>
               <time>{format(s.start)}</time><span>{s.title}</span></button>)}</section>
-          <section className="card list"><div className="panel-title"><h2>Annotations</h2><button disabled={identityBlocked} onClick={startNew}>Add annotation</button></div>
+          <section className="card list"><div className="panel-title"><h2>Annotations</h2>
+            <button disabled={identityBlocked} onClick={startNew}>Add annotation</button>
+            <button disabled={identityBlocked||!segment} onClick={()=>{
+              const t=Math.max(segment.start,Math.min(Math.round(frameTime.current??time),segment.end-1));
+              setEditor({kind:'mark',label:'',start:t/1000,end:Math.min(t+1500,segment.end)/1000});
+              setDrawing(null);}}>Add mark</button></div>
             <div className="cue-list">{!cues.length&&<p className="muted">No annotations yet.</p>}
             {cues.map(c=><button key={c.id} aria-current={c.id===selection} onClick={()=>selectCue(c)}>
               <time>{format(c.start,true)}</time><span>{c.label||KINDS[c.kind][0]}</span></button>)}</div></section>
@@ -706,8 +785,12 @@ function Studio() {
             <input type="number" min="1" value={setup[key]} onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
           <label className="field">Analysis samples per second<input type="number" min="2" max="12" value={setup.sampleHz}
             onChange={e=>setSetup({...setup,sampleHz:e.target.value})}/></label>
+          <div className="two">{[['start','Analysis start (source s)'],['end','Analysis end (source s)']].map(([key,label])=>
+            <label key={key} className="field">{label}<input type="number" step=".001" value={setup[key]}
+              onChange={e=>setSetup({...setup,[key]:e.target.value})}/></label>)}</div>
           <div className="actions"><button disabled={!canAnalyze||!segment} onClick={()=>{setTab('review');draw('video',false,'calibrate');}}>
             {calibration?'Replace fixed-camera corners':'Mark fixed-camera corners'}</button>
+            <button disabled={!source||busy} onClick={autoCalibrate}>Auto-calibrate from frame</button>
             {calibration&&<button onClick={()=>setCalibration(null)}>Clear corners</button>}</div>
           {calibration&&<div className="two">{[['calStart','Calibration start (source s)'],['calEnd','Calibration end (source s)']].map(([key,label])=>
             <label key={key} className="field">{label}<input type="number" step=".001" value={setup[key]}
