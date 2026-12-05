@@ -712,7 +712,7 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     if "ball" not in ball_tracks:
                         ball_tracks["ball"] = []
                     ball_tracks["ball"].append((t, field_xy))
-                ball = {"image": ball_xy, "pitch": field_xy, "status": "observed",
+                ball = {"image": ball_xy, "pitch": field_xy if field_xy is not None else ball_xy, "status": "observed",
                         "confidence": round(confidence, 3), "speed": speed,
                         "size_px": round(max(box[2] - box[0], box[3] - box[1]), 2)}
             frame = {"t": t, "shot": shot, "players": players, "ball": ball,

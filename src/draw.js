@@ -374,7 +374,9 @@ function actors(ctx,data,frame,tx,view,layers) {
       goalkeeper:'#8bd3ff',defender:'#ff96ae',pivot:'#f4c578',
       midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'};
     const ring=roleRings[entity.formation_role??entity.role] ?? '#edf6ff';
-    const [x,y]=tx.project(player[key]);
+    // On radar, use pitch coords when available; fall back to image coords when not calibrated
+    const useImageCoords = view === 'radar' && !player.pitch;
+    const [x,y]=tx.project(player[useImageCoords ? 'image' : 'pitch']);
     let dx=x,dy=y;
     for (const [ox,oy] of [[0,0],[-20,0],[20,0],[0,-19],[0,19],[24,-18],[-24,18],[-29,-16],[29,16]]) {
       const px=x+ox,py=y+oy;
@@ -406,10 +408,13 @@ function actors(ctx,data,frame,tx,view,layers) {
     drawFormationLines(ctx,tx,frame.players,data.actors,layers);
   }
 
-  if (view === 'radar' && layers.ball !== false && frame.ball && frame.ball.pitch && point(frame.ball.pitch)) {
-    ballTrailState.push({x:frame.ball.pitch[0],y:frame.ball.pitch[1],t:now});
-    if (ballTrailState.length > BALL_TRAIL_SIZE) ballTrailState.shift();
-    drawBallTrail(ctx,tx);
+  if (view === 'radar' && layers.ball !== false && frame.ball) {
+    const bp = frame.ball.pitch && point(frame.ball.pitch) ? frame.ball.pitch : frame.ball.image;
+    if (bp && point(bp)) {
+      ballTrailState.push({x:bp[0],y:bp[1],t:now});
+      if (ballTrailState.length > BALL_TRAIL_SIZE) ballTrailState.shift();
+      drawBallTrail(ctx,tx);
+    }
   }
 }
 
