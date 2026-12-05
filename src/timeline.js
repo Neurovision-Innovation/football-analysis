@@ -21,6 +21,7 @@ export const KINDS = {
   ball_recovery: ['Ball recovery', '#4ecdc4'],
   pass: ['Pass', '#4ecdc4'],
   empty_space: ['Empty space', '#ffc768'],
+  block_transition: ['Block transition', '#4ecdc4'],
 };
 
 export function layerAllows(kind, layers) {
@@ -151,7 +152,8 @@ export function validate(data) {
     // Events: timestamped match events (goal, corner, penalty, etc.)
     const eventIds = new Set();
     const validEventKinds = new Set(['goal','corner_kick','penalty','free_kick','kick_off',
-      'offside','hand_ball','ball_out','fault']);
+      'offside','hand_ball','ball_out','fault','pass','ball_recovery','empty_space',
+      'block_transition']);
     for (const ev of (s.events ?? [])) {
       if (!object(ev) || !idOK(ev.id) || eventIds.has(ev.id) ||
         !validEventKinds.has(ev.kind) || typeof ev.label !== 'string' ||

@@ -524,18 +524,16 @@ def analyze(path, options, report=lambda *_: None, should_cancel=None):
 
 
 def analyze_pipe(path, options, report=lambda *_: None, should_cancel=None):
-    """Analyze raw BGR24 frames piped to stdin from FFmpeg.
+    """Analyze raw BGR24 frames piped from an FFmpeg process reading a stream URL.
 
-    Options must include ``width``, ``height`` and ``fps``. Reads
-    ``width * height * 3`` bytes per frame from ``stdin`` (defaults to
-    ``sys.stdin.buffer``).
+    ``path`` is the stream URL (e.g. an HLS .m3u8 playlist or direct MP4 URL).
+    FFmpeg is spawned internally to decode the stream and pipe raw BGR24 frames
+    to the analysis loop. Options must include ``width``, ``height`` and ``fps``.
     """
     width = int(options["width"])
     height = int(options["height"])
     fps = float(options.get("fps", 25.0))
-    if stdin is None:
-        stdin = sys.stdin.buffer
-    return _analyze_source((width, height, fps), None, options, report, should_cancel, stdin=stdin)
+    return _analyze_source((width, height, fps), path, options, report, should_cancel)
 
 
 def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
@@ -605,12 +603,28 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
         start_ms = float(options.get("start") or 0) * 1000
         end_ms = float(options.get("end") or float("inf")) * 1000
 
-        # --- Automatic calibration from the first decoded frame ---
+        # --- Automatic calibration from multiple frames ---
         auto_calib = None
         if options.get("calibration") is None:
-            # Read the first frame from FFmpeg stdout for calibration
-            raw = stdin.read(frame_size)
-            if len(raw) == frame_size:
+            # Try up to 20 frames spread across the video for calibration
+            frame_count = 0
+            calibration_attempts = 0
+            best_calib = None
+            best_confidence = 0.0
+
+            # Read frames sequentially until we find good calibration
+            # or run out of frames
+            while calibration_attempts < 30:
+                raw = stdin.read(frame_size)
+                if len(raw) < frame_size:
+                    break
+                calibration_attempts += 1
+                frame_index += 1
+
+                # Only try calibration every 3rd frame to get diverse samples
+                if calibration_attempts % 3 != 0:
+                    continue
+
                 probe_arr = np.frombuffer(raw, dtype=np.uint8).reshape(
                     pipe_height, pipe_width, 3
                 )
@@ -618,24 +632,20 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     suggested = suggest_corners(probe_arr, pitch)
                 except Exception:
                     suggested = None
-                if suggested and suggested.get("corners") and suggested.get("confidence", 0) >= 0.5:
-                    auto_calib = {
-                        "mode": "fixed",
-                        "image": suggested["corners"],
-                        "start": start_ms,
-                        "end": end_ms,
-                    }
-                    # Re-process this first frame through the normal loop
-                    # by prepending it to the frame stream. We store it
-                    # as the first frame to process.
-                    _first_frame_arr = probe_arr
-                    _first_frame_t = round(frame_index * frame_interval_ms + offset)
-                else:
-                    _first_frame_arr = None
-                    _first_frame_t = None
-            else:
-                _first_frame_arr = None
-                _first_frame_t = None
+
+                if suggested and suggested.get("corners") and suggested.get("confidence", 0) > best_confidence:
+                    best_calib = suggested
+                    best_confidence = suggested.get("confidence", 0)
+                    if best_confidence >= 0.4:
+                        break  # Good enough calibration found
+
+            if best_calib:
+                auto_calib = {
+                    "mode": "fixed",
+                    "image": best_calib["corners"],
+                    "start": start_ms,
+                    "end": end_ms,
+                }
         else:
             _first_frame_arr = None
             _first_frame_t = None
@@ -792,20 +802,27 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
             end_ms = float(options.get("end") or duration) * 1000
             scale = min(1, 1280 / width, 960 / height)
 
-            # --- Automatic calibration from the first decoded frame ---
-            # If no calibration is provided, run pitch-line detection on the
-            # first frame so ball pitch projection and speed estimation work
-            # without manual corner marking.
+            # --- Automatic calibration from multiple frames ---
             auto_calib = None
             if options.get("calibration") is None:
-                try:
-                    seek_ts = int(start_ms / 1000 / float(stream.time_base))
-                    container.seek(seek_ts, stream=stream)
-                except Exception:
-                    pass
+                # Try multiple frames for calibration
+                auto_calib = None
+                best_calib = None
+                best_confidence = 0.0
+                calibration_attempts = 0
+
+                # Try frames spread across the first portion of the video
+                calibration_frame_count = 0
                 for _probe_frame in container.decode(stream):
                     if _probe_frame.pts is None or _probe_frame.time_base is None:
                         continue
+                    calibration_attempts += 1
+                    calibration_frame_count += 1
+
+                    # Only try every 5th frame to get diverse samples
+                    if calibration_attempts % 5 != 0:
+                        continue
+
                     probe_arr = _probe_frame.reformat(
                         width=round(width * scale),
                         height=round(height * scale),
@@ -815,14 +832,23 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                         suggested = suggest_corners(probe_arr, pitch)
                     except Exception:
                         suggested = None
-                    if suggested and suggested.get("corners") and suggested.get("confidence", 0) >= 0.5:
-                        auto_calib = {
-                            "mode": "fixed",
-                            "image": suggested["corners"],
-                            "start": start_ms,
-                            "end": end_ms,
-                        }
-                    break
+
+                    if suggested and suggested.get("corners") and suggested.get("confidence", 0) > best_confidence:
+                        best_calib = suggested
+                        best_confidence = suggested.get("confidence", 0)
+                        if best_confidence >= 0.4:
+                            break  # Good enough calibration found
+
+                    if calibration_attempts >= 30:
+                        break
+
+                if best_calib:
+                    auto_calib = {
+                        "mode": "fixed",
+                        "image": best_calib["corners"],
+                        "start": start_ms,
+                        "end": end_ms,
+                    }
                 # Re-seek to the analysis start for the real decode loop
                 try:
                     seek_ts = int(start_ms / 1000 / float(stream.time_base))
