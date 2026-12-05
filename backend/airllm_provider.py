@@ -14,8 +14,6 @@ from __future__ import annotations
 
 from typing import Optional
 
-import torch
-
 from .llm import ProviderError
 
 
@@ -42,23 +40,47 @@ class AirLLMProvider:
         self.prefetching = prefetching
         self.device = device
         self._model = None
-        self._load()
+        self._load_error: Optional[str] = None
 
-    def _load(self) -> None:
+    def _ensure_loaded(self) -> None:
+        """Lazy-load the AirLLM model on first use.
+
+        The import and model load are deferred to first use so that the module
+        can be imported without pulling in heavy PyTorch/transformers
+        dependencies.
+        """
+        if self._model is not None:
+            return
+        if self._load_error is not None:
+            raise ProviderError(f"AirLLM provider failed to load: {self._load_error}")
+
+        try:
+            import torch
+        except ImportError as exc:
+            self._load_error = (
+                "AirLLM provider requires PyTorch with CUDA. "
+                "Install the CUDA wheel and set FOOTBALL_YOLO_DEVICE=cuda:0 "
+                "(or auto)."
+            )
+            raise ProviderError(self._load_error) from exc
+
         if not torch.cuda.is_available():
-            raise ProviderError(
+            self._load_error = (
                 "AirLLM provider requires a CUDA device. FOOTBALL_LLM_PROVIDER=airllm "
                 "was set but no CUDA device is available."
             )
+            raise ProviderError(self._load_error)
+
         try:
             from airllm import AutoModel  # type: ignore
         except ImportError as exc:
-            raise ProviderError(
+            self._load_error = (
                 "AirLLM provider requested (FOOTBALL_LLM_PROVIDER=airllm) but the "
                 "airllm package is not installed. Install it with "
                 "``pip install airllm`` in the Football Studio environment, or unset "
                 "FOOTBALL_LLM_PROVIDER to use an HTTP provider such as llama.cpp."
-            ) from exc
+            )
+            raise ProviderError(self._load_error) from exc
 
         try:
             kwargs: dict = {}
@@ -70,9 +92,10 @@ class AirLLMProvider:
                 kwargs["prefetching"] = False
             self._model = AutoModel.from_pretrained(self.model_id, **kwargs)
         except Exception as exc:  # noqa: BLE001 - surface provider setup failures clearly
-            raise ProviderError(
+            self._load_error = (
                 f"AirLLM provider could not load model {self.model_id}: {exc}"
-            ) from exc
+            )
+            raise ProviderError(self._load_error) from exc
 
     def list_models(self) -> list[dict]:
         """Return the single loaded model in OpenAI-compatible shape."""
@@ -103,7 +126,3 @@ class AirLLMProvider:
             return tokenizer.decode(generation_output.sequences[0])
         except Exception as exc:  # noqa: BLE001 - generation failures are provider errors
             raise ProviderError(f"AirLLM generation failed: {exc}") from exc
-
-    def _ensure_loaded(self) -> None:
-        if self._model is None:
-            raise ProviderError("AirLLM model failed to load.")

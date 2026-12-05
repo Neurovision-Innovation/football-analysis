@@ -1,7 +1,8 @@
-"""Pitch-line calibration helpers.
+"""Pitch-line calibration helpers - multi-frame, multi-strategy version.
 
-The helper is deterministic and reports confidence. It never invents corners
-when the pitch boundary is not visible; the caller can decide how to proceed.
+The helper attempts automatic pitch-line calibration on a video frame,
+returning corners with explicit confidence. It never invents corners when
+the pitch boundary is not visible.
 """
 from __future__ import annotations
 
@@ -39,9 +40,9 @@ def _merge(segments) -> list[tuple[float, np.ndarray]]:
                 d = _line_distance(row[1], mid)
                 if d <= 10:
                     row[0] += length
-                    if length > row[0] * .25:
+                    if length > row[0] * 0.25:
                         row[1] = coords
-                    row[2] = row[2] * .7 + angle * .3
+                    row[2] = row[2] * 0.7 + angle * 0.3
                     break
         else:
             merged.append([length, coords, angle])
@@ -74,6 +75,7 @@ def _order(corners: np.ndarray) -> np.ndarray:
 
 
 def _support(mask: np.ndarray, corners: np.ndarray) -> float:
+    """Measure how much white-line support exists along each quad edge."""
     scores = []
     for index in range(4):
         a = corners[index]
@@ -94,35 +96,31 @@ def _support(mask: np.ndarray, corners: np.ndarray) -> float:
     return float(np.mean(scores))
 
 
-def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> dict:
-    """Return pitch corners with an explicit confidence.
+def _preprocess(image: np.ndarray, scale: float) -> tuple[np.ndarray, np.ndarray]:
+    """Enhanced preprocessing: stronger line detection with morphology."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    ``corners`` are in source image coordinates, ordered top-left, top-right,
-    bottom-right, bottom-left as seen from the camera.
-    """
-    if image is None or not isinstance(image, np.ndarray) or image.ndim != 3 or image.size == 0:
-        raise ValueError("A decoded video frame is required for pitch-line calibration.")
+    # White line mask - wider tolerance for varied lighting
+    white = cv2.inRange(hsv, (0, 0, 90), (180, 100, 255))
 
-    height, width = image.shape[:2]
-    scale = min(1.0, 960 / max(width, 1), 720 / max(height, 1))
-    scaled = cv2.resize(image, (round(width * scale), round(height * scale))) if scale < 1 else image
-    gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(scaled, cv2.COLOR_BGR2HSV)
-    white = cv2.inRange(hsv, (0, 0, 110), (180, 90, 255))
-    edges = cv2.Canny(gray, 40, 120)
+    # Canny edges with lower thresholds for faint lines
+    edges = cv2.Canny(gray, 30, 100)
+
+    # Combine edges with white mask
     line_edges = cv2.bitwise_and(edges, cv2.bitwise_or(white, edges))
 
-    segments = _segments(line_edges, scale)
-    if not segments:
-        return {"method": "none", "corners": None, "confidence": 0.0,
-                "warnings": ["No pitch lines were visible in this frame."]}
+    # Morphological operations to connect broken line segments
+    kernel_h = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
+    kernel_v = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
+    line_edges = cv2.morphologyEx(line_edges, cv2.MORPH_CLOSE, kernel_h)
+    line_edges = cv2.morphologyEx(line_edges, cv2.MORPH_CLOSE, kernel_v)
 
-    lines = _merge([(length, coords, angle) for length, coords, angle in segments])
-    lines = [row for row in lines if row[0] >= max(60, min(width, height) * .18)]
-    if len(lines) < 4:
-        return {"method": "none", "corners": None, "confidence": 0.0,
-                "warnings": ["At least four long pitch lines are required for calibration."]}
+    return gray, line_edges, white
 
+
+def _try_quadrilateral(lines, width, height, white) -> dict | None:
+    """Try to form a quadrilateral from detected line groups."""
     groups: list[tuple[float, list[np.ndarray]]] = []
     for length, coords in lines:
         angle = math.degrees(math.atan2(coords[3] - coords[1], coords[2] - coords[0])) % 180
@@ -142,7 +140,7 @@ def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> 
             if len(rows_b) < 2 or angle_b <= angle_a:
                 continue
             delta = abs((angle_a - angle_b + 90) % 180 - 90)
-            if delta < 35:
+            if delta < 30:  # Need roughly perpendicular lines
                 continue
             for ia in (0, 1):
                 for ib in (0, 1):
@@ -152,20 +150,20 @@ def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> 
                         _intersection(rows_a[1 - ia], rows_b[1]),
                         _intersection(rows_a[1 - ia], rows_b[0]),
                     ]
-                    if any(point is None for point in quad):
+                    if any(p is None for p in quad):
                         continue
                     corners = _order(np.array(quad))
                     area = cv2.contourArea(corners.astype(np.float32))
-                    if area < width * height * .04:
+                    if area < width * height * 0.03:
                         continue
                     if not cv2.isContourConvex(corners.astype(np.float32)):
                         continue
                     support = _support(white, corners)
-                    candidates.append((support, area, corners))
+                    if support > 0.5:
+                        candidates.append((support, area, corners))
 
     if not candidates:
-        return {"method": "none", "corners": None, "confidence": 0.0,
-                "warnings": ["Pitch lines did not form a usable quadrilateral."]}
+        return None
 
     support, area, corners = max(candidates, key=lambda item: (item[0], item[1]))
     confidence = round(min(1.0, support * min(1.0, area / (width * height) * 2.5)), 2)
@@ -174,9 +172,77 @@ def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> 
         warnings.append("Pitch boundary support is partial; corners may need review.")
     if confidence < .6:
         warnings.append("Low confidence: use the frame where the full pitch is visible.")
+
     return {
         "method": "pitch-lines",
-        "corners": [[round(float(value), 1) for value in point] for point in corners],
+        "corners": [[round(float(v), 1) for v in point] for point in corners],
         "confidence": confidence,
         "warnings": warnings,
     }
+
+
+def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> dict:
+    """Return pitch corners with an explicit confidence.
+
+    Attempts calibration on the frame as-is, and if that fails, tries
+    enhanced preprocessing (stronger morphology) before giving up.
+
+    ``corners`` are in source image coordinates, ordered top-left, top-right,
+    bottom-right, bottom-left as seen from the camera.
+    """
+    if image is None or not isinstance(image, np.ndarray) or image.ndim != 3 or image.size == 0:
+        raise ValueError("A decoded video frame is required for pitch-line calibration.")
+
+    height, width = image.shape[:2]
+    scale = min(1.0, 960 / max(width, 1), 720 / max(height, 1))
+    scaled = cv2.resize(image, (round(width * scale), round(height * scale))) if scale < 1 else image
+
+    # First attempt: standard processing
+    gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(scaled, cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(hsv, (0, 0, 110), (180, 90, 255))
+    edges = cv2.Canny(gray, 40, 120)
+    line_edges = cv2.bitwise_and(edges, cv2.bitwise_or(white, edges))
+
+    segments = _segments(line_edges, scale)
+    if segments:
+        lines = _merge([(length, coords, angle) for length, coords, angle in segments])
+        lines = [row for row in lines if row[0] >= max(60, min(width, height) * 0.18)]
+        if len(lines) >= 4:
+            result = _try_quadrilateral(lines, width, height, white)
+            if result and result["confidence"] >= 0.5:
+                return result
+
+    # Second attempt: enhanced preprocessing with morphology
+    gray2, line_edges2, white2 = _preprocess(scaled, scale)
+    segments2 = _segments(line_edges2, scale)
+    if segments2:
+        lines2 = _merge([(length, coords, angle) for length, coords, angle in segments2])
+        lines2 = [row for row in lines2 if row[0] >= max(60, min(width, height) * 0.15)]
+        if len(lines2) >= 4:
+            result = _try_quadrilateral(lines2, width, height, white2)
+            if result and result["confidence"] >= 0.4:
+                result["warnings"] = [
+                    "Pitch boundary support is partial; corners may need review."
+                ]
+                return result
+
+    # Third attempt: even more relaxed thresholds
+    edges3 = cv2.Canny(gray, 20, 80)
+    line_edges3 = cv2.bitwise_and(edges3, white)
+    segments3 = _segments(line_edges3, scale)
+    if segments3:
+        lines3 = _merge([(length, coords, angle) for length, coords, angle in segments3])
+        lines3 = [row for row in lines3 if row[0] >= max(40, min(width, height) * 0.10)]
+        if len(lines3) >= 4:
+            result = _try_quadrilateral(lines3, width, height, white)
+            if result:
+                result["warnings"] = [
+                    "Low confidence: automatic calibration is uncertain; "
+                    "manual corner marking is recommended."
+                ]
+                return result
+
+    return {"method": "none", "corners": None, "confidence": 0.0,
+            "warnings": ["Pitch lines did not form a usable quadrilateral. "
+                         "Try a frame with the full pitch visible, or mark corners manually."]}

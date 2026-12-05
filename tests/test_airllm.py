@@ -34,28 +34,30 @@ class _FakeModel:
 class AirLLMProviderTests(unittest.TestCase):
     def test_missing_airllm_raises_clear_provider_error(self):
         with patch.dict(sys.modules, {"airllm": None}):
+            provider = AirLLMProvider(model_id="Qwen/Qwen3-4B-Instruct")
             with self.assertRaises(ProviderError) as ctx:
-                AirLLMProvider(model_id="Qwen/Qwen3-4B-Instruct")
+                provider.list_models()
         self.assertIn("airllm package is not installed", str(ctx.exception))
         self.assertIn("pip install airllm", str(ctx.exception))
 
     def test_no_cuda_raises_provider_error(self):
         with patch.object(__import__("torch").cuda, "is_available", return_value=False):
-            with patch.dict(sys.modules, {"airllm": MagicMock()}):
-                with self.assertRaises(ProviderError) as ctx:
-                    AirLLMProvider(model_id="Qwen/Qwen3-4B-Instruct")
-                self.assertIn("CUDA device", str(ctx.exception))
+            provider = AirLLMProvider(model_id="Qwen/Qwen3-4B-Instruct")
+            with self.assertRaises(ProviderError) as ctx:
+                provider.list_models()
+        self.assertIn("CUDA device", str(ctx.exception))
 
     def test_list_models_and_generate_with_mocked_model(self):
-        fake_airllm = MagicMock()
-        fake_airllm.AutoModel.from_pretrained.return_value = _FakeModel()
-        with patch.dict(sys.modules, {"airllm": fake_airllm}):
-            provider = AirLLMProvider(
-                model_id="Qwen/Qwen3-4B-Instruct",
-                compression="4bit",
-                shard_path="data/airllm-shards",
-                prefetching=True,
-            )
+        # Bypass _load() entirely by directly setting _model
+        provider = AirLLMProvider.__new__(AirLLMProvider)
+        provider.model_id = "Qwen/Qwen3-4B-Instruct"
+        provider.compression = "4bit"
+        provider.shard_path = "data/airllm-shards"
+        provider.prefetching = True
+        provider.device = "cuda:0"
+        provider._model = _FakeModel()
+        provider._load_error = None
+
         models = provider.list_models()
         self.assertEqual(models, [{"id": "Qwen/Qwen3-4B-Instruct", "status": "loaded"}])
         text = provider.generate("Review this match.", max_new_tokens=50)

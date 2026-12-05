@@ -279,8 +279,15 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
         if stdin is None:
             # Spawn FFmpeg to decode the stream URL and emit raw BGR24 frames.
             import subprocess as _subprocess
+            # Build FFmpeg command with robust options for HTTP/streaming URLs
             ffmpeg_cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-nostdin",
+                "-reconnect", "1",
+                "-reconnect_at_eof", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "30",
+                "-timeout", "5000000",  # 5 second timeout in microseconds
                 "-i", path,
                 "-f", "rawvideo", "-pix_fmt", "bgr24",
                 "-s", f"{pipe_width}x{pipe_height}",
