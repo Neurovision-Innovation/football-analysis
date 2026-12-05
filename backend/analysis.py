@@ -80,8 +80,8 @@ class Detector:
             if not Path(path).is_file():
                 raise ValueError("FOOTBALL_YOLO_MODEL must be a readable local weight file.")
             self.device = resolve_device(os.environ.get("FOOTBALL_YOLO_DEVICE"))
-            self.imgsz = _bounded_int("FOOTBALL_YOLO_IMGSZ", 960, 320, 1920)
-            raw_confidence = os.environ.get("FOOTBALL_YOLO_CONF", ".15")
+            self.imgsz = _bounded_int("FOOTBALL_YOLO_IMGSZ", 1280, 320, 1920)
+            raw_confidence = os.environ.get("FOOTBALL_YOLO_CONF", ".05")
             try:
                 self.confidence = float(raw_confidence)
             except ValueError as exc:
