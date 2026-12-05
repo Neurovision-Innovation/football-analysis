@@ -247,6 +247,117 @@ function drawPersistentEvents(ctx,segment,t,tx,layers) {
   }
 }
 
+function renderPassingLines(ctx,segment,t,tx,layers) {
+  if (layers.tactics === false) return;
+  const evts=segment.events??[];
+  for (const ev of evts) {
+    if (ev.kind !== 'pass') continue;
+    if (ev.start <= t && t < ev.end) {
+      const pts = ev.pitch ?? [];
+      if (pts.length >= 2) {
+        const [x1,y1] = tx.project(pts[0]);
+        const [x2,y2] = tx.project(pts[1]);
+        ctx.beginPath();
+        ctx.moveTo(x1,y1);
+        ctx.lineTo(x2,y2);
+        ctx.strokeStyle = '#4ecdc4';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8,4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // Draw arrow head at end
+        const angle = Math.atan2(y2-y1, x2-x1);
+        const headLen = 12;
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI/6), y2 - headLen * Math.sin(angle - Math.PI/6));
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI/6), y2 - headLen * Math.sin(angle + Math.PI/6));
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function renderEmptyAreas(ctx,segment,t,tx,layers) {
+  if (layers.areas === false) return;
+  const evts=segment.events??[];
+  for (const ev of evts) {
+    if (ev.kind !== 'empty_space') continue;
+    if (ev.start <= t && t < ev.end) {
+      const pts = ev.pitch ?? [];
+      if (pts.length) {
+        const [x,y] = tx.project(pts[0]);
+        ctx.beginPath();
+        ctx.arc(x, y, 30 * tx.scale, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 176, 77, 0.3)';
+        ctx.fill();
+        ctx.strokeStyle = '#ffc768';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function renderBlockCorrelations(ctx,segment,t,tx,layers) {
+  if (layers.tactics === false) return;
+  const evts=segment.events??[];
+  for (const ev of evts) {
+    if (ev.kind !== 'block_transition') continue;
+    if (ev.start <= t && t < ev.end) {
+      const pts = ev.pitch ?? [];
+      if (pts.length >= 2) {
+        const [x1,y1] = tx.project(pts[0]);
+        const [x2,y2] = tx.project(pts[1]);
+        ctx.beginPath();
+        ctx.moveTo(x1,y1);
+        ctx.lineTo(x2,y2);
+        ctx.strokeStyle = '#ff6b6b';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([10,6]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // Draw arrow head at end
+        const angle = Math.atan2(y2-y1, x2-x1);
+        const headLen = 14;
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI/6), y2 - headLen * Math.sin(angle - Math.PI/6));
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI/6), y2 - headLen * Math.sin(angle + Math.PI/6));
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function renderBallRecovery(ctx,segment,t,tx,layers) {
+  if (layers.ball === false) return;
+  const evts=segment.events??[];
+  const persistenceMs = 3000;
+  for (const ev of evts) {
+    if (ev.kind !== 'ball_recovery') continue;
+    if (ev.start <= t && t < ev.end || ev.end < t && (t - ev.end) <= persistenceMs) {
+      const pts=ev.pitch??[];
+      if (pts.length) {
+        const [x,y]=tx.project(pts[0]);
+        ctx.beginPath();
+        ctx.arc(x, y, 12 * tx.scale, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(78, 205, 196, 0.6)';
+        ctx.fill();
+        ctx.strokeStyle = '#4ecdc4';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = '#4ecdc4';
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+}
+
 function actors(ctx,data,frame,tx,view,layers) {
   const placed = [];
   const key = view==='video'?'image':'pitch';
@@ -346,6 +457,10 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
     renderFormations(ctx,segment,t,tx,layers);
     renderEvents(ctx,segment,t,tx,layers);
     renderTactics(ctx,segment,t,tx,layers);
+    renderPassingLines(ctx,segment,t,tx,layers);
+    renderEmptyAreas(ctx,segment,t,tx,layers);
+    renderBlockCorrelations(ctx,segment,t,tx,layers);
+    renderBallRecovery(ctx,segment,t,tx,layers);
   }
   if (layers.annotations !== false) for (const cue of timed) {
     if (!layerAllows(cue.kind,layers)) continue;

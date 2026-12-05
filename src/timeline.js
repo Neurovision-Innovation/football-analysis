@@ -1,19 +1,33 @@
 export const KINDS = {
   attack: ['Attacking shape', '#83edab'], defence: ['Defensive shape', '#ff96ae'],
   buildup: ['Build-up shape', '#8eafff'], recovery: ['Recovery shape', '#f4c578'],
-  pass: ['Observed pass', '#f7fbff'], lane: ['Passing option', '#f7fbff'],
+  pass: ['Observed pass', '#f7fbff'], lane: ['Passing option', '#8bd3ff'],
   space: ['Open space', '#ffc768'], hole: ['Defensive gap', '#ff7d87'],
   highlight: ['Highlight', '#7fe5e6'], tag: ['Tag', '#f7fbff'],
   ball: ['Ball observation', '#f7fbff'], phase: ['Phase', '#9cdbfc'],
   transition: ['Formation transition', '#83edab'],
   mark: ['Mark', '#ffd166'], line: ['Line', '#8bd3ff'],
   area: ['Area', '#8fe1b5'], description: ['Description', '#dfe7f5'],
+  // Event kinds
+  goal: ['Goal', '#ffd700'], corner_kick: ['Corner kick', '#ffd700'],
+  penalty: ['Penalty', '#ff6b6b'], free_kick: ['Free kick', '#4ecdc4'],
+  kick_off: ['Kick off', '#4ecdc4'], offside: ['Offside', '#ff6b6b'],
+  hand_ball: ['Hand ball', '#ff6b6b'], ball_out: ['Ball out', '#95a5a6'],
+  fault: ['Fault', '#e74c3c'],
+  // Block types
+  defense_block: ['Defensive block', '#ff96ae'], attacking_block: ['Attacking block', '#83edab'],
+  midfield_block: ['Midfield block', '#8eafff'],
+  // Transition types
+  ball_recovery: ['Ball recovery', '#4ecdc4'],
+  pass: ['Pass', '#4ecdc4'],
+  empty_space: ['Empty space', '#ffc768'],
 };
 
 export function layerAllows(kind, layers) {
   if (!layers || layers.annotations === false) return false;
   const map = {ball:'ball', tag:'tags', mark:'marks', line:'lines', pass:'lines', lane:'lines',
     space:'areas', hole:'areas', area:'areas', event:'events', formation:'formations',
+    tactic:'tactics', transition:'tactics', event:'events', formation:'formations',
     tactic:'tactics', transition:'tactics'};
   const layer = map[kind] ?? 'tactics';
   return layers[layer] !== false;
@@ -251,7 +265,31 @@ export function frameAt(frames, t) {
 }
 
 export function activeCues(segment, t) {
-  return segment.cues.filter(cue => cue.start <= t && t < cue.end);
+  // Start with regular cues
+  const cues = segment.cues.filter(cue => cue.start <= t && t < cue.end);
+
+  // Add events that are active at time t
+  for (const ev of (segment.events ?? [])) {
+    if (ev.start <= t && t < ev.end) {
+      cues.push(ev);
+    }
+  }
+
+  // Add formations that are active at time t
+  for (const fm of (segment.formations ?? [])) {
+    if (fm.start <= t && t < fm.end) {
+      cues.push(fm);
+    }
+  }
+
+  // Add tactics (transitions) that are active at time t
+  for (const tac of (segment.tactics ?? [])) {
+    if (tac.start <= t && t < tac.end) {
+      cues.push(tac);
+    }
+  }
+
+  return cues;
 }
 
 export function geometryAt(cue, t, frame, view) {

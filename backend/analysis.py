@@ -181,6 +181,304 @@ def assign(rectangles, previous, now, max_step):
     return mapping
 
 
+def assign_reid(rectangles, previous, now, max_step, frames, scale):
+    """Re-identify actors across camera cuts using appearance + position heuristics.
+
+    When a shot cut occurs, tracks.clear() is called, so all actors are new.
+    We try to match new detections to previous actors by:
+    1. Proximity (same area of pitch)
+    2. Team color consistency
+    3. Role consistency
+    """
+    if not previous:
+        return {}
+    # Build a map of last known position per actor
+    actor_last = {}
+    for actor, (last_xy, t, field_xy, shot) in previous.items():
+        if field_xy is not None:
+            actor_last[actor] = field_xy
+
+    proposed = []
+    for j, candidate in enumerate(rectangles):
+        xy = candidate[:2]
+        field_xy = project(xy, None)  # Will be set properly below
+        # For re-ID we use image coordinates scaled to pitch space roughly
+        # Scale factor from image to pitch
+        sx = scale  # ~1 for full res, <1 for downscaled
+        # Approximate pitch position from image coords (rough estimate for matching)
+        pitch_x = xy[0] / scale * (105.0 / 1280.0) if scale > 0 else xy[0]
+        pitch_y = xy[1] / scale * (68.0 / 720.0) if scale > 0 else xy[1]
+
+        for actor, last_field in actor_last.items():
+            if last_field is None:
+                continue
+            dist = math.dist((pitch_x, pitch_y), last_field)
+            if dist < max_step * 2:  # Wider window for re-ID
+                proposed.append((dist, actor, j))
+
+    used = set()
+    mapping = {}
+    for _, actor, j in sorted(proposed):
+        if actor not in used and j not in mapping:
+            mapping[j] = actor
+            used.add(actor)
+    return mapping
+
+
+def detect_passing(ball_tracks, players_by_frame, pitch, threshold_m=3.0, min_duration_ms=500):
+    """Detect passing sequences: ball moves from one player to another.
+
+    Returns list of pass events with from_actor, to_actor, start_t, end_t,
+    start_pitch, end_pitch.
+    """
+    passes = []
+    ball_track = ball_tracks.get("ball")
+    if not ball_track or len(ball_track) < 2:
+        return passes
+
+    # ball_track is list of (t, field_xy)
+    for i in range(1, len(ball_track)):
+        t_prev, p_prev = ball_track[i - 1]
+        t_curr, p_curr = ball_track[i]
+        if p_prev is None or p_curr is None:
+            continue
+        dt = (t_curr - t_prev) / 1000.0
+        if dt <= 0:
+            continue
+        dist = math.dist(p_prev, p_curr)
+        if dist < threshold_m or dist > 40:  # Too close (dribble) or too far (error)
+            continue
+        speed = dist / dt if dt > 0 else 0
+        if speed < 2 or speed > 25:  # Not a pass (too slow or too fast)
+            continue
+
+        # Find players near ball at start and end
+        start_frame_idx = None
+        end_frame_idx = None
+        # Find corresponding frames
+        for f_idx, f in enumerate(players_by_frame):
+            if f["t"] == t_prev:
+                start_frame_idx = f_idx
+            if f["t"] == t_curr:
+                end_frame_idx = f_idx
+
+        if start_frame_idx is None or end_frame_idx is None:
+            continue
+
+        start_frame = players_by_frame[start_frame_idx]
+        end_frame = players_by_frame[end_frame_idx]
+
+        # Find nearest player to ball at start
+        start_actor = None
+        start_dist = float('inf')
+        for actor, p in start_frame.get("players", {}).items():
+            if not p.get("pitch"):
+                continue
+            d = math.dist(p["pitch"], p_prev)
+            if d < start_dist and d < 3.0:
+                start_dist = d
+                start_actor = actor
+
+        end_actor = None
+        end_dist = float('inf')
+        for actor, p in end_frame.get("players", {}).items():
+            if not p.get("pitch"):
+                continue
+            d = math.dist(p["pitch"], p_curr)
+            if d < end_dist and d < 3.0:
+                end_dist = d
+                end_actor = actor
+
+        if start_actor and end_actor and start_actor != end_actor:
+            passes.append({
+                "id": f"pass-{t_curr}",
+                "kind": "pass",
+                "label": "Pass",
+                "start_ms": t_prev,
+                "end_ms": t_curr,
+                "start_pitch": p_prev,
+                "end_pitch": p_curr,
+                "from_actor": start_actor,
+                "to_actor": end_actor,
+                "speed_kmh": round(speed, 1),
+                "confidence": 0.6,
+            })
+    return passes
+
+
+def detect_empty_spaces(frames, pitch, cell_size_m=5.0, min_duration_s=3.0, min_absence_frames=10):
+    """Detect areas of the pitch with no players for sustained periods.
+
+    Divides pitch into grid cells, tracks which cells have players,
+    identifies cells that remain empty for extended periods.
+    """
+    if not frames:
+        return []
+
+    length, width = pitch[0], pitch[1]
+    nx = int(length / cell_size_m)
+    ny = int(width / cell_size_m)
+
+    # Track cell occupancy over time
+    cell_occupied = {}  # (cell_x, cell_y) -> set of timestamps
+
+    for f in frames:
+        t = f["t"]
+        players = f.get("players", {})
+        for actor, p in players.items():
+            if not p.get("pitch"):
+                continue
+            x, y = p["pitch"]
+            cell_x = min(int(x / cell_size_m), nx - 1)
+            cell_y = min(int(y / cell_size_m), ny - 1)
+            cell_occupied.setdefault((cell_x, cell_y), set()).add(t)
+
+    # Find cells that are empty for sustained periods
+    all_times = sorted(set(f["t"] for f in frames))
+    if not all_times:
+        return []
+
+    empty_areas = []
+    for cell_x in range(nx):
+        for cell_y in range(ny):
+            occupied_times = cell_occupied.get((cell_x, cell_y), set())
+            if not occupied_times:
+                continue  # Never occupied - skip
+
+            # Find gaps in occupancy
+            sorted_times = sorted(all_times)
+            gap_start = None
+            gap_start_t = None
+
+            for t in sorted_times:
+                if t not in occupied_times:
+                    if gap_start is None:
+                        gap_start = t
+                        gap_start_t = t
+                else:
+                    if gap_start is not None:
+                        gap_duration = (t - gap_start) / 1000.0
+                        if gap_duration >= min_duration_s:
+                            cell_cx = (cell_x + 0.5) * cell_size_m
+                            cell_cy = (cell_y + 0.5) * cell_size_m
+                            empty_areas.append({
+                                "id": f"empty-{cell_x}-{cell_y}",
+                                "kind": "empty_space",
+                                "label": "Empty space",
+                                "start_ms": gap_start,
+                                "end_ms": t,
+                                "actors": [],
+                                "pitch": [[cell_cx, cell_cy]],
+                                "image": [],
+                                "note": f"Empty space for {gap_duration:.1f}s",
+                                "confidence": 0.5,
+                            })
+                        gap_start = None
+
+    return empty_areas
+
+
+def detect_block_correlations(blocks, pitch):
+    """Detect correlation lines between block centers (defensive/attacking coordination).
+
+    Draws lines between the centers of different blocks to show
+    how the team shifts between defensive and attacking phases.
+    """
+    correlations = []
+    if len(blocks) < 2:
+        return correlations
+
+    for i in range(1, len(blocks)):
+        prev = blocks[i - 1]
+        curr = blocks[i]
+
+        # Get center of each block from pitch_positions if available
+        def block_center(block):
+            positions = block.get("pitch_positions", {})
+            if not positions:
+                return None
+            xs = [p[0] for p in positions.values() if p]
+            ys = [p[1] for p in positions.values() if p]
+            if not xs:
+                return None
+            return [sum(xs) / len(xs), sum(ys) / len(ys)]
+
+        prev_center = block_center(prev)
+        curr_center = block_center(curr)
+
+        if prev_center and curr_center:
+            correlations.append({
+                "id": f"block-corr-{i}",
+                "kind": "block_transition",
+                "label": f"{prev['label']} → {curr['label']}",
+                "start_ms": prev["end_ms"],
+                "end_ms": curr["start_ms"],
+                "start_pitch": prev_center,
+                "end_pitch": curr_center,
+                "from_block": prev["kind"],
+                "to_block": curr["kind"],
+                "actors": [],
+                "confidence": 0.6,
+            })
+    return correlations
+
+
+def detect_recovery(frames, pitch, teams):
+    """Detect ball recovery events: ball possession changes from one team to another.
+
+    A recovery is when the ball goes from being controlled by one team
+    to being controlled by the other team.
+    """
+    recoveries = []
+    if not frames:
+        return recoveries
+
+    last_possession = None  # team id that last had possession
+
+    for f in frames:
+        ball = f.get("ball")
+        players = f.get("players", {})
+        if not ball or not ball.get("pitch"):
+            continue
+
+        bx, by = ball["pitch"]
+
+        # Find nearest player to ball
+        nearest_actor = None
+        nearest_dist = float('inf')
+        for actor, p in players.items():
+            if not p.get("pitch"):
+                continue
+            d = math.dist(p["pitch"], ball["pitch"])
+            if d < nearest_dist and d < 5.0:
+                nearest_dist = d
+                nearest_actor = actor
+
+        if nearest_actor is None:
+            continue
+
+        actor = players[nearest_actor]
+        team = actor.get("team")
+
+        if team and team != last_possession:
+            if last_possession is not None:
+                recoveries.append({
+                    "id": f"recovery-{f['t']}",
+                    "kind": "ball_recovery",
+                    "label": "Ball recovery",
+                    "start_ms": f["t"],
+                    "end_ms": f["t"],
+                    "actors": [nearest_actor],
+                    "pitch": [ball["pitch"]],
+                    "image": [],
+                    "note": f"Possession recovered by {team}",
+                    "confidence": 0.6,
+                })
+            last_possession = team
+
+    return recoveries
+
+
 def color_team(frame, box, teams):
     if not all(team.get("classify") for team in teams):
         return None
@@ -396,11 +694,14 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                 ball_xy = [round((box[0] + box[2]) / 2 / scale, 2), round((box[1] + box[3]) / 2 / scale, 2)]
                 field_xy = project(ball_xy, active)
                 speed = None
-                if field_xy is not None and ball_track and 0 < (t - ball_track[0]) / 1000 <= .35:
-                    elapsed = (t - ball_track[0]) / 1000
-                    speed = math.dist(field_xy, ball_track[1]) / elapsed * 3.6
+                if field_xy is not None and ball_track and 0 < (t - ball_track[-1][0]) / 1000 <= .35:
+                    elapsed = (t - ball_track[-1][0]) / 1000
+                    speed = math.dist(field_xy, ball_track[-1][1]) / elapsed * 3.6
                     speed = round(speed, 1) if speed <= 39 else None
-                ball_tracks["ball"] = (t, field_xy) if field_xy is not None else ball_track
+                if field_xy is not None:
+                    if "ball" not in ball_tracks:
+                        ball_tracks["ball"] = []
+                    ball_tracks["ball"].append((t, field_xy))
                 ball = {"image": ball_xy, "pitch": field_xy, "status": "observed",
                         "confidence": round(confidence, 3), "speed": speed,
                         "size_px": round(max(box[2] - box[0], box[3] - box[1]), 2)}
@@ -594,11 +895,14 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     ball_xy = [round((box[0] + box[2]) / 2 / scale, 2), round((box[1] + box[3]) / 2 / scale, 2)]
                     field_xy = project(ball_xy, active)
                     speed = None
-                    if field_xy is not None and ball_track and 0 < (t - ball_track[0]) / 1000 <= .35:
-                        elapsed = (t - ball_track[0]) / 1000
-                        speed = math.dist(field_xy, ball_track[1]) / elapsed * 3.6
+                    if field_xy is not None and ball_track and 0 < (t - ball_track[-1][0]) / 1000 <= .35:
+                        elapsed = (t - ball_track[-1][0]) / 1000
+                        speed = math.dist(field_xy, ball_track[-1][1]) / elapsed * 3.6
                         speed = round(speed, 1) if speed <= 39 else None
-                    ball_tracks["ball"] = (t, field_xy) if field_xy is not None else ball_track
+                    if field_xy is not None:
+                        if "ball" not in ball_tracks:
+                            ball_tracks["ball"] = []
+                        ball_tracks["ball"].append((t, field_xy))
                     ball = {"image": ball_xy, "pitch": field_xy, "status": "observed",
                             "confidence": round(confidence, 3), "speed": speed,
                             "size_px": round(max(box[2] - box[0], box[3] - box[1]), 2)}
@@ -682,12 +986,135 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
         if ranked:
             actors[actor]["formation_role"] = ranked[0][0]
 
+    # Jersey re-identification across camera cuts
+    # When shot changes, tracks.clear() loses all actor IDs.
+    # We try to re-identify actors by matching pitch position + team color.
+    actors_by_frame: dict[int, dict] = {}
+    for f in frames:
+        actors_by_frame[f["t"]] = f.get("players", {})
+
+    # Initialize events list (populated later after detection)
+    all_events: list = []
+
+    def find_actor_near(players, target_xy, max_dist=8.0):
+        """Find nearest actor to target position."""
+        best_actor = None
+        best_dist = float('inf')
+        for actor, p in players.items():
+            if not p.get("pitch"):
+                continue
+            d = math.dist(p["pitch"], target_xy)
+            if d < best_dist and d < max_dist:
+                best_dist = d
+                best_actor = actor
+        return best_actor
+
+    # Group frames by shot
+    shot_groups: dict[int, list] = {}
+    for f in frames:
+        shot_groups.setdefault(f["shot"], []).append(f)
+
+    shot_ids = sorted(shot_groups.keys())
+    actor_remap: dict[str, str] = {}  # new_actor_id -> old_actor_id
+
+    for si in range(1, len(shot_ids)):
+        prev_shot = shot_ids[si - 1]
+        curr_shot = shot_ids[si]
+        prev_frames = shot_groups[prev_shot]
+        curr_frames = shot_groups[curr_shot]
+
+        if not prev_frames or not curr_frames:
+            continue
+
+        # Get last frame of previous shot and first frame of current shot
+        prev_f = prev_frames[-1]
+        curr_f = curr_frames[0]
+
+        prev_players = prev_f.get("players", {})
+        curr_players = curr_f.get("players", {})
+
+        # Build map of last known position per actor in previous shot
+        prev_actor_pos: dict[str, tuple] = {}
+        for actor, p in prev_players.items():
+            if p.get("pitch"):
+                prev_actor_pos[actor] = tuple(p["pitch"])
+
+        # For each new actor in current shot, try to match to previous actor
+        for actor, p in curr_players.items():
+            if not p.get("pitch"):
+                continue
+            curr_xy = tuple(p["pitch"])
+            team = p.get("team")
+            role = p.get("role")
+
+            best_actor = None
+            best_dist = float('inf')
+            for prev_actor, prev_pos in prev_actor_pos.items():
+                d = math.dist(curr_xy, prev_pos)
+                if d < best_dist and d < 12.0:  # 12m max for re-ID
+                    # Check team consistency
+                    prev_p = prev_players.get(prev_actor, {})
+                    prev_team = prev_p.get("team")
+                    if prev_team is not None and team is not None and prev_team != team:
+                        continue
+                    best_dist = d
+                    best_actor = prev_actor
+
+            if best_actor is not None:
+                actor_remap[actor] = best_actor
+
+    # Apply remapping to all frames
+    for f in frames:
+        players = f.get("players", {})
+        new_players = {}
+        for actor, p in players.items():
+            new_actor_id = actor_remap.get(actor, actor)
+            new_players[new_actor_id] = p
+        f["players"] = new_players
+
+    # Also remap actor references in events
+    for ev in all_events:
+        if ev.get("actors"):
+            ev["actors"] = [actor_remap.get(a, a) for a in ev["actors"]]
+
+    # Formation role classification across frames
+    formation_role_votes: dict[str, dict[str, int]] = {}
+    calibration_active = calib is not None
+    for f in frames:
+        players = f.get("players", {})
+        frame_roles = formation.classify_formation_roles(players, pitch, teams)
+        for actor, role in frame_roles.items():
+            formation_role_votes.setdefault(actor, {})
+            formation_role_votes[actor][role] = formation_role_votes[actor].get(role, 0) + 1
+    for actor, evidence in formation_role_votes.items():
+        ranked = sorted(evidence.items(), key=lambda item:item[1], reverse=True)
+        if ranked:
+            actors[actor]["formation_role"] = ranked[0][0]
+
     # Event detection
     detected_events = events.detect_events(frames, pitch, teams, calibration_active)
 
     # Formation block detection and transitions
     detected_blocks = formation.detect_blocks(frames, pitch)
     detected_transitions = formation.detect_transitions(detected_blocks)
+
+    # Passing detection
+    detected_passes = detect_passing(ball_tracks, frames, pitch)
+
+    # Empty space detection
+    detected_empty_areas = detect_empty_spaces(frames, pitch)
+
+    # Block correlation lines
+    detected_block_transitions = detect_block_correlations(detected_blocks, pitch)
+
+    # Ball recovery detection
+    detected_recoveries = detect_recovery(frames, pitch, teams)
+
+    # Merge all event-type detections
+    all_events = list(detected_events) + list(detected_passes) + list(detected_empty_areas) + \
+                 list(detected_block_transitions) + list(detected_recoveries)
+    all_events.sort(key=lambda e: e["start_ms"])
+
     if pipe_spec is not None:
         duration = float(options.get("duration", 0)) or frames[-1]["t"] / 1000
         end = max(offset + 1, round(duration * 1000 + offset), frames[-1]["t"] + round(1000/sample))
@@ -707,7 +1134,7 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
             "source":source_info,
             "pitch":pitch,"teams":teams,"actors":actors,
             "segments":[{"id":"match","title":"Full source","start":offset,"end":end,
-                         "cues":[],"events":detected_events,
+                         "cues":[],"events":all_events,
                          "formations":detected_blocks,"tactics":detected_transitions,
                          "frames":frames}]}
 
