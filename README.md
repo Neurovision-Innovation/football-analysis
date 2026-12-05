@@ -26,6 +26,22 @@ python -m venv .venv
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Bind only to loopback. The Windows start shortcut uses port `8010` to avoid an existing local service; the manual command above uses `8000`. Jobs, resumable upload sessions and uploaded originals are saved in `data/`; `FOOTBALL_DATA` overrides that location. On restart, queued work is resubmitted; a job that was running is marked interrupted and can be retried. The Source panel exposes cancel and retry controls, and terminal jobs can be deleted. Retention cleanup defaults to seven days. The default local upload cap is 20 GiB and large local files upload in resumable chunks. Analysis uploads a copy. Review-only playback uses a local browser object URL.
 
+### Auto-start on Windows boot / logon
+
+The Windows launcher (`data/deploy/start-studio.ps1`) is configured to start automatically on user logon via two mechanisms:
+
+1. **Startup folder shortcut**: `Neurovision Football Studio.lnk` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\`, which launches `powershell.exe -ExecutionPolicy Bypass -File "data\deploy\start-studio.ps1" -Port 8010 -BindHost 127.0.0.1` on logon.
+2. **Registry Run key**: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NeurovisionFootballStudio` with the same command.
+
+These start the app on port `8010` bound to `127.0.0.1`. System-level boot (before user login) requires elevation; use an elevated PowerShell session to register a scheduled task with `schtasks /Create /SC ONSTART` if needed.
+
+To disable auto-start, delete the shortcut and remove the registry value:
+
+```powershell
+Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Neurovision Football Studio.lnk" -Force
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "NeurovisionFootballStudio" -Force
+```
+
 ### Authentication
 
 The default local build has no login. To protect a shared or LAN instance, set both `FOOTBALL_AUTH_USER` and `FOOTBALL_AUTH_PASSWORD` (at least eight characters) before starting the server. The app then requires HTTP Basic authentication for the page and API; only `GET /api/health` remains public for local monitoring. Half-configured credentials fail at startup. Basic auth over plain HTTP is only suitable for a trusted loopback/LAN path: put the app behind HTTPS (a reverse proxy is fine) before exposing it beyond the local machine. This is single-user authentication, not multi-tenant accounts or role separation.
