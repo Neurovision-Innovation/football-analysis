@@ -125,7 +125,15 @@ class Detector:
         return detections
 
     def detect(self, frame):
-        return self.detect_batch([frame])[0]
+        result = self.model.predict(
+            frame, conf=self.confidence, imgsz=self.imgsz, max_det=80,
+            device=self.device, half=self.device.startswith("cuda"), verbose=False)[0]
+        detections = []
+        for box in result.boxes:
+            name = result.names[int(box.cls.item())].lower()
+            if name in {"person", "player", "goalkeeper", "referee", "sports ball", "ball"}:
+                detections.append((name, box.xyxy[0].tolist(), float(box.conf.item())))
+        return detections
 
 
 def fit_calibration(calibration, width, height, pitch, offset):
