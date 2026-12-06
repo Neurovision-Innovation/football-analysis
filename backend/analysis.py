@@ -76,21 +76,21 @@ class Detector:
     def __init__(self, path):
         self.model = None
         self.device = "cpu"
+        self.imgsz = _bounded_int("FOOTBALL_YOLO_IMGSZ", 1280, 320, 1920)
+        raw_confidence = os.environ.get("FOOTBALL_YOLO_CONF", ".05")
+        try:
+            self.confidence = float(raw_confidence)
+        except ValueError as exc:
+            raise ValueError("FOOTBALL_YOLO_CONF must be a number between 0 and 1.") from exc
+        if not 0 < self.confidence <= 1:
+            raise ValueError("FOOTBALL_YOLO_CONF must be a number between 0 and 1.")
+        self.batch = _bounded_int("FOOTBALL_YOLO_BATCH", 4, 1, 32)
         if path:
             if not Path(path).is_file():
                 raise ValueError("FOOTBALL_YOLO_MODEL must be a readable local weight file.")
             self.device = resolve_device(os.environ.get("FOOTBALL_YOLO_DEVICE"))
-            self.imgsz = _bounded_int("FOOTBALL_YOLO_IMGSZ", 1280, 320, 1920)
-            raw_confidence = os.environ.get("FOOTBALL_YOLO_CONF", ".05")
-            try:
-                self.confidence = float(raw_confidence)
-            except ValueError as exc:
-                raise ValueError("FOOTBALL_YOLO_CONF must be a number between 0 and 1.") from exc
-            if not 0 < self.confidence <= 1:
-                raise ValueError("FOOTBALL_YOLO_CONF must be a number between 0 and 1.")
             from ultralytics import YOLO
             self.model = YOLO(path)
-            self.batch = _bounded_int("FOOTBALL_YOLO_BATCH", 4, 1, 32)
             names = set(self.model.names.values())
             if not names.intersection({"person", "player", "goalkeeper", "referee"}):
                 raise ValueError("The YOLO model must expose person or football actor classes.")
@@ -673,7 +673,7 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     balls.append((box, confidence))
                     continue
                 x = float((box[0] + box[2]) / 2 / scale)
-                y = float(box[3] / scale)
+                y = float((box[1] + box[3]) / 2 / scale)
                 people.append((x, y, box, confidence, name))
             tracks = {key: value for key, value in tracks.items() if t - value[1] <= 420}
             matches = assign(people, tracks, t, math.hypot(width, height) * .045)
@@ -890,7 +890,7 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                         balls.append((box, confidence))
                         continue
                     x = float((box[0] + box[2]) / 2 / scale)
-                    y = float(box[3] / scale)
+                    y = float((box[1] + box[3]) / 2 / scale)
                     people.append((x, y, box, confidence, name))
                 tracks = {key: value for key, value in tracks.items() if t - value[1] <= 420}
                 matches = assign(people, tracks, t, math.hypot(width, height) * .045)
