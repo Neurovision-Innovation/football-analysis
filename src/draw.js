@@ -474,7 +474,14 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   }
   if (layers.players) actors(ctx,data,frame,tx,view,layers);
   const ball=frame.ball?.[radar?'pitch':'image'];
-  if (layers.ball && point(ball) && !['off_camera','occluded'].includes(frame.ball.status)) {
+  if (!ball && radar && frame.ball) {
+    const bp = frame.ball.pitch && point(frame.ball.pitch) ? frame.ball.pitch : frame.ball.image;
+    if (bp && point(bp)) {
+      dot(ctx,...tx.project(bp),radar?6:5,'#fff','#152030',2);
+      if (layers.speeds && Number.isFinite(frame.ball.speed)) pill(ctx,frame.ball.speed.toFixed(1)+' km/h',
+        Math.max(tx.x+28,Math.min(tx.x+tx.w-28,tx.project(bp)[0])),Math.min(tx.y+tx.h-9,tx.project(bp)[1]+9),'#eef5fb',10);
+    }
+  } else if (layers.ball && point(ball) && !['off_camera','occluded'].includes(frame.ball.status)) {
     dot(ctx,...tx.project(ball),radar?6:5,'#fff','#152030',2);
     if (layers.speeds && Number.isFinite(frame.ball.speed)) pill(ctx,frame.ball.speed.toFixed(1)+' km/h',
       Math.max(tx.x+28,Math.min(tx.x+tx.w-28,tx.project(ball)[0])),Math.min(tx.y+tx.h-9,tx.project(ball)[1]+9),'#eef5fb',10);

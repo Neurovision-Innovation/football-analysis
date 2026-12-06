@@ -613,15 +613,16 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
 
         # --- Automatic calibration from multiple frames ---
         auto_calib = None
+        calibration_frames = []  # (t, arr_scaled, shot, active) tuples consumed during calibration
         if options.get("calibration") is None:
-            # Try up to 20 frames spread across the video for calibration
-            frame_count = 0
+            # Try up to 30 frames spread across the video for calibration
             calibration_attempts = 0
             best_calib = None
             best_confidence = 0.0
 
-            # Read frames sequentially until we find good calibration
-            # or run out of frames
+            # Read frames sequentially for calibration samples
+            # These frames are stored and re-processed after calibration so
+            # nothing is lost at the start of a pipe/HLS stream.
             while calibration_attempts < 30:
                 raw = stdin.read(frame_size)
                 if len(raw) < frame_size:
@@ -629,13 +630,25 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                 calibration_attempts += 1
                 frame_index += 1
 
+                t_cal = round(frame_index * frame_interval_ms + offset)
+                if t_cal >= end_ms:
+                    break
+                if t_cal < start_ms:
+                    # Still consume but skip early frames
+                    continue
+                arr_cal = np.frombuffer(raw, dtype=np.uint8).reshape(
+                    pipe_height, pipe_width, 3
+                )
+                scaled_w = round(width * scale)
+                scaled_h = round(height * scale)
+                arr_scaled_cal = cv2.resize(arr_cal, (scaled_w, scaled_h))
+                calibration_frames.append((t_cal, arr_scaled_cal, shot, None))
+
                 # Only try calibration every 3rd frame to get diverse samples
                 if calibration_attempts % 3 != 0:
                     continue
 
-                probe_arr = np.frombuffer(raw, dtype=np.uint8).reshape(
-                    pipe_height, pipe_width, 3
-                )
+                probe_arr = arr_scaled_cal
                 try:
                     suggested = suggest_corners(probe_arr, pitch)
                 except Exception:
@@ -662,6 +675,18 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
             options.get("calibration") or auto_calib,
             width, height, pitch, offset,
         )
+        # Process calibration frames through detection so nothing is lost
+        for (t_cal, arr_cal, shot_cal, _) in calibration_frames:
+            active_cal = None
+            if calib is not None and calib[2] <= t_cal < calib[3]:
+                active_cal = calib
+            pending.append((t_cal, arr_cal, shot_cal, active_cal))
+        if len(pending) >= detector.batch:
+            detections = detector.detect_batch([item[1] for item in pending])
+            for (item_t, item_arr, item_shot, item_active), frame_detections in zip(pending, detections):
+                check_cancelled()
+                collect(item_t, item_arr, item_shot, item_active, frame_detections)
+            pending.clear()
         prev_thumb = None
 
         def collect(t, arr, shot, active, detections):
@@ -1006,42 +1031,12 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
         if ranked and ranked[0][1] >= 3 and ranked[0][1] / sum(evidence.values()) >= .75:
             actors[actor]["role"] = ranked[0][0]
 
-    # Formation role classification across frames
-    formation_role_votes: dict[str, dict[str, int]] = {}
-    calibration_active = calib is not None
-    for f in frames:
-        players = f.get("players", {})
-        frame_roles = formation.classify_formation_roles(players, pitch, teams)
-        for actor, role in frame_roles.items():
-            formation_role_votes.setdefault(actor, {})
-            formation_role_votes[actor][role] = formation_role_votes[actor].get(role, 0) + 1
-    for actor, evidence in formation_role_votes.items():
-        ranked = sorted(evidence.items(), key=lambda item:item[1], reverse=True)
-        if ranked:
-            actors[actor]["formation_role"] = ranked[0][0]
-
     # Jersey re-identification across camera cuts
     # When shot changes, tracks.clear() loses all actor IDs.
     # We try to re-identify actors by matching pitch position + team color.
     actors_by_frame: dict[int, dict] = {}
     for f in frames:
         actors_by_frame[f["t"]] = f.get("players", {})
-
-    # Initialize events list (populated later after detection)
-    all_events: list = []
-
-    def find_actor_near(players, target_xy, max_dist=8.0):
-        """Find nearest actor to target position."""
-        best_actor = None
-        best_dist = float('inf')
-        for actor, p in players.items():
-            if not p.get("pitch"):
-                continue
-            d = math.dist(p["pitch"], target_xy)
-            if d < best_dist and d < max_dist:
-                best_dist = d
-                best_actor = actor
-        return best_actor
 
     # Group frames by shot
     shot_groups: dict[int, list] = {}
@@ -1106,12 +1101,8 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
             new_players[new_actor_id] = p
         f["players"] = new_players
 
-    # Also remap actor references in events
-    for ev in all_events:
-        if ev.get("actors"):
-            ev["actors"] = [actor_remap.get(a, a) for a in ev["actors"]]
-
-    # Formation role classification across frames
+    # Formation role classification across frames (after re-ID remapping so
+    # actor IDs are stable across camera cuts)
     formation_role_votes: dict[str, dict[str, int]] = {}
     calibration_active = calib is not None
     for f in frames:
