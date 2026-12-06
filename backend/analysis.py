@@ -728,6 +728,15 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     if 0 < elapsed <= .35:
                         speed = math.dist(field_xy, prev_track[2]) / elapsed * 3.6
                         speed = round(speed, 1) if speed <= 39 else None
+                # Image-space speed fallback when no calibration available
+                if speed is None and prev_track and prev_track[2] is not None:
+                    elapsed = (t - prev_track[1]) / 1000
+                    if 0 < elapsed <= .35:
+                        px_dist = math.dist(xy, prev_track[0])
+                        # Approximate: pitch length 105m maps to image width ~1280px at scale
+                        meters_per_px = pitch[0] / (width * scale) if scale > 0 else 0
+                        speed = px_dist * meters_per_px * 3.6 / elapsed
+                        speed = round(speed, 1) if speed <= 39 else None
                 tracks[actor] = (xy, t, field_xy, shot)
                 players[actor] = {"image": xy, "pitch": field_xy, "speed": speed, "confidence": round(confidence, 3)}
             ball = None
@@ -741,10 +750,21 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                     elapsed = (t - ball_track[-1][0]) / 1000
                     speed = math.dist(field_xy, ball_track[-1][1]) / elapsed * 3.6
                     speed = round(speed, 1) if speed <= 39 else None
+                # Image-space speed fallback for ball when no calibration
+                if speed is None and ball_track and 0 < (t - ball_track[-1][0]) / 1000 <= .35:
+                    elapsed = (t - ball_track[-1][0]) / 1000
+                    px_dist = math.dist(ball_xy, ball_track[-1][0] if isinstance(ball_track[-1], tuple) else ball_track[-1][0])
+                    meters_per_px = pitch[0] / (width * scale) if scale > 0 else 0
+                    speed = px_dist * meters_per_px * 3.6 / elapsed
+                    speed = round(speed, 1) if speed <= 39 else None
                 if field_xy is not None:
                     if "ball" not in ball_tracks:
                         ball_tracks["ball"] = []
                     ball_tracks["ball"].append((t, field_xy))
+                else:
+                    if "ball_image" not in ball_tracks:
+                        ball_tracks["ball_image"] = []
+                    ball_tracks["ball_image"].append((t, ball_xy))
                 ball = {"image": ball_xy, "pitch": field_xy if field_xy is not None else ball_xy, "status": "observed",
                         "confidence": round(confidence, 3), "speed": speed,
                         "size_px": round(max(box[2] - box[0], box[3] - box[1]), 2)}
