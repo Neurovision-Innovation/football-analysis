@@ -375,7 +375,7 @@ function actors(ctx,data,frame,tx,view,layers) {
       midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'};
     const ring=roleRings[entity.formation_role??entity.role] ?? '#edf6ff';
     // On radar, use pitch coords when available; fall back to image coords when not calibrated
-    const useImageCoords = view === 'radar' && !player.pitch;
+    const useImageCoords = view === 'video' || (view === 'radar' && !player.pitch);
     const [x,y]=tx.project(player[useImageCoords ? 'image' : 'pitch']);
     let dx=x,dy=y;
     for (const [ox,oy] of [[0,0],[-20,0],[20,0],[0,-19],[0,19],[24,-18],[-24,18],[-29,-16],[29,16]]) {
