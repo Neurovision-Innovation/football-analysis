@@ -360,11 +360,12 @@ function renderBallRecovery(ctx,segment,t,tx,layers) {
 
 function actors(ctx,data,frame,tx,view,layers) {
   const placed = [];
-  const key = view==='video'?'image':'pitch';
   const radius = view==='radar'?14:10;
   const now = frame.t;
   for (const [id,player] of Object.entries(frame.players)) {
-    if (!point(player[key]) || ['occluded','off_camera'].includes(player.status)) continue;
+    const hasCoords = view === 'video' ? point(player.image)
+      : (view === 'radar' ? (point(player.pitch) || point(player.image)) : false);
+    if (!hasCoords || ['occluded','off_camera'].includes(player.status)) continue;
     const entity=data.actors[id];
     if (!entity) continue;
     if (entity.role==='referee' && layers?.referee===false) continue;
@@ -374,9 +375,23 @@ function actors(ctx,data,frame,tx,view,layers) {
       goalkeeper:'#8bd3ff',defender:'#ff96ae',pivot:'#f4c578',
       midfielder:'#8eafff',winger:'#83edab',attacker:'#ff7d87',referee:'#ffdf6b'};
     const ring=roleRings[entity.formation_role??entity.role] ?? '#edf6ff';
-    // On radar, use pitch coords when available; fall back to image coords when not calibrated
-    const useImageCoords = view === 'video' || (view === 'radar' && !player.pitch);
-    const [x,y]=tx.project(player[useImageCoords ? 'image' : 'pitch']);
+    // On video view, always use image coords. On radar, use pitch coords when
+    // calibrated; fall back to image coords mapped to radar canvas when not.
+    let x, y;
+    if (view === 'video') {
+      [x, y] = tx.project(player.image);
+    } else if (view === 'radar' && player.pitch) {
+      [x, y] = tx.project(player.pitch);
+    } else if (view === 'radar' && player.image) {
+      // No calibration: map image coords directly onto radar canvas so the
+      // relative positions of players are still visible.
+      const nx = player.image[0] / data.source.size[0];
+      const ny = player.image[1] / data.source.size[1];
+      x = tx.x + nx * tx.w;
+      y = tx.y + ny * tx.h;
+    } else {
+      continue; // No usable coordinates
+    }
     let dx=x,dy=y;
     for (const [ox,oy] of [[0,0],[-20,0],[20,0],[0,-19],[0,19],[24,-18],[-24,18],[-29,-16],[29,16]]) {
       const px=x+ox,py=y+oy;
@@ -474,12 +489,23 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   }
   if (layers.players) actors(ctx,data,frame,tx,view,layers);
   const ball=frame.ball?.[radar?'pitch':'image'];
-  if (!ball && radar && frame.ball) {
-    const bp = frame.ball.pitch && point(frame.ball.pitch) ? frame.ball.pitch : frame.ball.image;
-    if (bp && point(bp)) {
-      dot(ctx,...tx.project(bp),radar?6:5,'#fff','#152030',2);
+  if (radar && frame.ball && layers.ball !== false && !['off_camera','occluded'].includes(frame.ball.status)) {
+    let bx, by;
+    if (frame.ball.pitch && point(frame.ball.pitch)) {
+      [bx, by] = tx.project(frame.ball.pitch);
+    } else if (frame.ball.image && point(frame.ball.image)) {
+      // No calibration: map image coords directly onto radar canvas
+      const nx = frame.ball.image[0] / data.source.size[0];
+      const ny = frame.ball.image[1] / data.source.size[1];
+      bx = tx.x + nx * tx.w;
+      by = tx.y + ny * tx.h;
+    } else {
+      bx = by = null;
+    }
+    if (bx != null) {
+      dot(ctx,bx,by,radar?6:5,'#fff','#152030',2);
       if (layers.speeds && Number.isFinite(frame.ball.speed)) pill(ctx,frame.ball.speed.toFixed(1)+' km/h',
-        Math.max(tx.x+28,Math.min(tx.x+tx.w-28,tx.project(bp)[0])),Math.min(tx.y+tx.h-9,tx.project(bp)[1]+9),'#eef5fb',10);
+        Math.max(tx.x+28,Math.min(tx.x+tx.w-28,bx)),Math.min(tx.y+tx.h-9,by+9),'#eef5fb',10);
     }
   } else if (layers.ball && point(ball) && !['off_camera','occluded'].includes(frame.ball.status)) {
     dot(ctx,...tx.project(ball),radar?6:5,'#fff','#152030',2);
