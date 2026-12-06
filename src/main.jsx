@@ -421,7 +421,7 @@ function Studio() {
         await applyAnalysis(generated, identifier);
         return;
       }
-      await new Promise(resolve=>setTimeout(resolve,700));
+      await new Promise(resolve=>setTimeout(resolve,1000));
     }
   }
 

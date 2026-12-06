@@ -420,7 +420,7 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
             raise HTTPException(409, "The timeline is not ready.")
         path = repository.path(identifier) / "timeline.json"
         if not path.is_file():
-            raise HTTPException(404)
+            raise HTTPException(404, "The timeline file is missing. The job may have been interrupted—try retrying.")
         return FileResponse(path, media_type="application/json")
 
     @app.post("/api/jobs/{identifier}/cancel", status_code=202)
