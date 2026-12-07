@@ -181,11 +181,63 @@ def _try_quadrilateral(lines, width, height, white) -> dict | None:
     }
 
 
+def _try_calibration_on_arr(arr: np.ndarray, width: int, height: int,
+                           conf_threshold: float) -> dict | None:
+    """Run the full corner-detection pipeline on one scaled array."""
+    scale_w = width / max(arr.shape[1], 1)
+    scale_h = height / max(arr.shape[0], 1)
+    gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(arr, cv2.COLOR_BGR2HSV)
+
+    # White line mask - wider tolerance for varied lighting
+    white = cv2.inRange(hsv, (0, 0, 90), (180, 100, 255))
+
+    # Try multiple Canny thresholds
+    for low, high in ((40, 120), (30, 100), (20, 80), (15, 60)):
+        edges = cv2.Canny(gray, low, high)
+        line_edges = cv2.bitwise_and(edges, cv2.bitwise_or(white, edges))
+        segments = _segments(line_edges, 1.0)
+        if not segments:
+            continue
+        lines = _merge([(length, coords, angle)
+                        for length, coords, angle in segments])
+        min_len = max(30, min(width, height) * 0.08)
+        lines = [row for row in lines if row[0] >= min_len]
+        if len(lines) < 4:
+            continue
+        result = _try_quadrilateral(lines, width, height, white)
+        if result and result["confidence"] >= conf_threshold:
+            return result
+
+    # Also try morphology-enhanced preprocessing on best effort
+    kernel_h = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
+    kernel_v = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
+    for low, high in ((40, 120), (30, 100), (20, 80)):
+        edges = cv2.Canny(gray, low, high)
+        line_edges = cv2.bitwise_and(edges, cv2.bitwise_or(white, edges))
+        line_edges = cv2.morphologyEx(line_edges, cv2.MORPH_CLOSE, kernel_h)
+        line_edges = cv2.morphologyEx(line_edges, cv2.MORPH_CLOSE, kernel_v)
+        segments = _segments(line_edges, 1.0)
+        if not segments:
+            continue
+        lines = _merge([(length, coords, angle)
+                        for length, coords, angle in segments])
+        min_len = max(25, min(width, height) * 0.06)
+        lines = [row for row in lines if row[0] >= min_len]
+        if len(lines) < 4:
+            continue
+        result = _try_quadrilateral(lines, width, height, white)
+        if result and result["confidence"] >= conf_threshold * 0.8:
+            return result
+
+    return None
+
+
 def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> dict:
     """Return pitch corners with an explicit confidence.
 
-    Attempts calibration on the frame as-is, and if that fails, tries
-    enhanced preprocessing (stronger morphology) before giving up.
+    Attempts calibration on the frame at multiple scales and with multiple
+    preprocessing strategies before giving up.
 
     ``corners`` are in source image coordinates, ordered top-left, top-right,
     bottom-right, bottom-left as seen from the camera.
@@ -194,54 +246,28 @@ def suggest_corners(image: np.ndarray, pitch: Sequence[float] | None = None) -> 
         raise ValueError("A decoded video frame is required for pitch-line calibration.")
 
     height, width = image.shape[:2]
-    scale = min(1.0, 960 / max(width, 1), 720 / max(height, 1))
-    scaled = cv2.resize(image, (round(width * scale), round(height * scale))) if scale < 1 else image
 
-    # First attempt: standard processing
-    gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(scaled, cv2.COLOR_BGR2HSV)
-    white = cv2.inRange(hsv, (0, 0, 110), (180, 90, 255))
-    edges = cv2.Canny(gray, 40, 120)
-    line_edges = cv2.bitwise_and(edges, cv2.bitwise_or(white, edges))
+    # Try multiple scales: full res, then downscale if needed
+    scales = [1.0]
+    if max(width, height) > 1280:
+        scales.append(1280 / max(width, height))
+    if max(width, height) > 720:
+        scales.append(720 / max(width, height))
 
-    segments = _segments(line_edges, scale)
-    if segments:
-        lines = _merge([(length, coords, angle) for length, coords, angle in segments])
-        lines = [row for row in lines if row[0] >= max(60, min(width, height) * 0.18)]
-        if len(lines) >= 4:
-            result = _try_quadrilateral(lines, width, height, white)
-            if result and result["confidence"] >= 0.5:
-                return result
+    for scale in scales:
+        scaled_w = round(width * scale)
+        scaled_h = round(height * scale)
+        if scaled_w < 320 or scaled_h < 240:
+            continue
+        arr = cv2.resize(image, (scaled_w, scaled_h)) if scale < 1 else image
 
-    # Second attempt: enhanced preprocessing with morphology
-    gray2, line_edges2, white2 = _preprocess(scaled, scale)
-    segments2 = _segments(line_edges2, scale)
-    if segments2:
-        lines2 = _merge([(length, coords, angle) for length, coords, angle in segments2])
-        lines2 = [row for row in lines2 if row[0] >= max(60, min(width, height) * 0.15)]
-        if len(lines2) >= 4:
-            result = _try_quadrilateral(lines2, width, height, white2)
-            if result and result["confidence"] >= 0.4:
-                result["warnings"] = [
-                    "Pitch boundary support is partial; corners may need review."
-                ]
-                return result
-
-    # Third attempt: even more relaxed thresholds
-    edges3 = cv2.Canny(gray, 20, 80)
-    line_edges3 = cv2.bitwise_and(edges3, white)
-    segments3 = _segments(line_edges3, scale)
-    if segments3:
-        lines3 = _merge([(length, coords, angle) for length, coords, angle in segments3])
-        lines3 = [row for row in lines3 if row[0] >= max(40, min(width, height) * 0.10)]
-        if len(lines3) >= 4:
-            result = _try_quadrilateral(lines3, width, height, white)
-            if result:
-                result["warnings"] = [
-                    "Low confidence: automatic calibration is uncertain; "
-                    "manual corner marking is recommended."
-                ]
-                return result
+        result = _try_calibration_on_arr(arr, width, height, conf_threshold=0.45)
+        if result:
+            result["warnings"] = result.get("warnings", [])
+            if scale < 1:
+                result["warnings"].insert(0,
+                    "Calibrated from downscaled frame; corners are approximate.")
+            return result
 
     return {"method": "none", "corners": None, "confidence": 0.0,
             "warnings": ["Pitch lines did not form a usable quadrilateral. "
