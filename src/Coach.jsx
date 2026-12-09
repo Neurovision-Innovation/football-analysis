@@ -1,8 +1,8 @@
-import React,{useMemo,useState} from 'react';
+import React,{useEffect,useMemo,useState} from 'react';
 import {KINDS} from './timeline';
 
 const providers = {
-  local:{title:'Local llama.cpp / llama-swap',base:''},
+  local:{title:'Local llama.cpp / llama-swap',base:'http://127.0.0.1:8081/v1'},
   nvidia:{title:'NVIDIA NIM',base:'https://integrate.api.nvidia.com/v1'},
   openrouter:{title:'OpenRouter',base:'https://openrouter.ai/api/v1'},
   custom:{title:'Custom OpenAI-compatible provider',base:''},
@@ -38,7 +38,27 @@ export function buildEvidence(data, segment) {
   for(const [index,cue] of segment.cues.slice(0,100).entries()) {
     const name=KINDS[cue.kind]?.[0]??cue.kind;
     evidence.push({id:'cue-'+index,start_ms:cue.start,detail:
-      `Timeline annotation (${name}), ${cue.start}–${cue.end} ms: ${cue.label}. ${cue.note??''}`.slice(0,1500)});
+      `Timeline annotation (${name}), ${cue.start}—${cue.end} ms: ${cue.label}. ${cue.note??''}`.slice(0,1500)});
+  }
+  const roster=Object.entries(data.players??{});
+  for(const [index,[id,row]] of roster
+      .sort((a,b)=>(b[1].samples??0)-(a[1].samples??0)).slice(0,30).entries()) {
+    const label=data.actors[id]?.label??id;
+    const bits=[`${row.samples} samples`];
+    if(row.minutes!=null)bits.push(`${row.minutes.toFixed(2)} min on segment`);
+    if(row.distance_m!=null)bits.push(`${row.distance_m.toFixed(1)} m calibrated distance`);
+    else if(row.distance_px!=null)bits.push(`${row.distance_px.toFixed(0)} px image-space distance`);
+    if(row.top_speed_kmh!=null)bits.push(`peak ${row.top_speed_kmh.toFixed(1)} km/h`);
+    if(row.team)bits.push(`team ${row.team}`);
+    if(row.formation_role)bits.push(`role ${row.formation_role}`);
+    evidence.push({id:'player-'+index,start_ms:row.first_ms??0,detail:
+      `Analyzer report for ${label}: ${bits.join(', ')} (avg confidence ${row.avg_confidence??'n/a'}).`.slice(0,1500)});
+  }
+  if(Array.isArray(data.landmarks)&&data.landmarks.length) {
+    evidence.push({id:'landmarks',start_ms:segment.start,detail:
+      `${data.landmarks.length} landmarks available: `+data.landmarks.slice(0,12)
+        .map(l=>`${l.label}${l.pitch?' (pitch '+l.pitch.map(n=>Math.round(n)).join(',')+')':''}`).join('; ')+'.'
+        .slice(0,1500)});
   }
   return evidence;
 }
@@ -91,6 +111,16 @@ Cite specific evidence (events, formations, player tracks) for each finding.`;
   }
 
   const currentReport=report?.segment===segment?report?.result:null;
+
+  // Configured providers expose their model catalogue automatically; a custom
+  // provider loads as soon as a base URL is present (debounced for typing).
+  const autoBase=base.trim()||chosen.base;
+  useEffect(()=>{
+    if(hidden||busy)return;
+    if(!autoBase)return;
+    const timer=setTimeout(()=>send('models'),450);
+    return ()=>clearTimeout(timer);
+  },[kind,autoBase,available,hidden]);
   return <section className="card analysis" hidden={hidden}>
     <div className="panel-title"><div><h2>Coach with an LLM</h2><p>{evidence.length?
       evidence.length+' evidence items from the selected sequence':'No timeline evidence yet. Ask for an analysis plan.'}</p></div></div>

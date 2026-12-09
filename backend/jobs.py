@@ -21,6 +21,19 @@ from .errors import StaleAttempt
 
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
 
+# Windows can transiently report a just-replaced or just-deleted file as
+# missing or locked while an antivirus/indexer holds a share. A short bounded
+# retry turns those into ordinary reads instead of spurious 404s.
+READ_ATTEMPTS = 6
+READ_DELAY = 0.01
+WRITE_ATTEMPTS = 6
+WRITE_DELAY = 0.01
+
+
+class UnreadableJobRecord(ValueError):
+    """A stored job record exists but cannot be decoded."""
+
+
 
 class JobState(str, Enum):
     QUEUED = "queued"
@@ -139,6 +152,10 @@ class FileJobRepository:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        # Serialise readers and writers in this process. save() replaces the
+        # record atomically; the lock also keeps list() from scanning while a
+        # replace is in flight.
+        self.lock = RLock()
 
     def path(self, identifier: str) -> Path:
         if not IDENTIFIER.fullmatch(str(identifier)):
@@ -147,34 +164,81 @@ class FileJobRepository:
 
     def load(self, identifier: str) -> Job | None:
         path = self.path(identifier) / "job.json"
-        if not path.is_file():
-            return None
-        try:
-            return Job.from_dict(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
-            raise ValueError(f"Job {identifier} has an unreadable record.") from exc
+        with self.lock:
+            for attempt in range(READ_ATTEMPTS):
+                try:
+                    text = path.read_text(encoding="utf-8")
+                    break
+                except FileNotFoundError:
+                    if attempt + 1 < READ_ATTEMPTS:
+                        time.sleep(READ_DELAY)
+                        continue
+                    return None
+                except PermissionError as exc:
+                    if attempt + 1 < READ_ATTEMPTS:
+                        time.sleep(READ_DELAY)
+                        continue
+                    raise UnreadableJobRecord(
+                        f"Job {identifier} has an unreadable record.") from exc
+                except (OSError, UnicodeError) as exc:
+                    raise UnreadableJobRecord(
+                        f"Job {identifier} has an unreadable record.") from exc
+            else:  # pragma: no cover - the loop always returns or raises
+                return None
+            try:
+                return Job.from_dict(json.loads(text))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise UnreadableJobRecord(
+                    f"Job {identifier} has an unreadable record.") from exc
 
     def save(self, job: Job) -> None:
         directory = self.path(job.id)
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / "job.json"
-        temporary = directory / "job.tmp"
-        temporary.write_text(json.dumps(job.to_dict(), ensure_ascii=False, allow_nan=False),
-                             encoding="utf-8")
-        temporary.replace(target)
+        payload = json.dumps(job.to_dict(), ensure_ascii=False, allow_nan=False)
+        with self.lock:
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / "job.json"
+            # A unique temporary name keeps concurrent save() calls from
+            # clobbering each other's staging file.
+            temporary = directory / f"job.{uuid4().hex}.tmp"
+            try:
+                temporary.write_text(payload, encoding="utf-8")
+                for attempt in range(WRITE_ATTEMPTS):
+                    try:
+                        temporary.replace(target)
+                        break
+                    except FileNotFoundError:
+                        if attempt + 1 >= WRITE_ATTEMPTS:
+                            raise
+                        directory.mkdir(parents=True, exist_ok=True)
+                        temporary.write_text(payload, encoding="utf-8")
+                    except PermissionError:
+                        if attempt + 1 >= WRITE_ATTEMPTS:
+                            raise
+                        time.sleep(WRITE_DELAY)
+            finally:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def list(self) -> list[Job]:
         jobs = []
-        for directory in self.root.iterdir():
-            if not directory.is_dir() or not IDENTIFIER.fullmatch(directory.name):
-                continue
-            job = self.load(directory.name)
-            if job is not None:
-                jobs.append(job)
+        with self.lock:
+            for directory in self.root.iterdir():
+                if not directory.is_dir() or not IDENTIFIER.fullmatch(directory.name):
+                    continue
+                try:
+                    job = self.load(directory.name)
+                except UnreadableJobRecord:
+                    # One damaged record must not hide the rest of the queue.
+                    continue
+                if job is not None:
+                    jobs.append(job)
         return sorted(jobs, key=lambda job: job.created_at, reverse=True)
 
     def delete(self, identifier: str) -> None:
-        shutil.rmtree(self.path(identifier), ignore_errors=True)
+        with self.lock:
+            shutil.rmtree(self.path(identifier), ignore_errors=True)
 
 
 class JobService:
@@ -189,10 +253,15 @@ class JobService:
         return self._save(Job.new(uuid4().hex, source, options))
 
     def get(self, identifier: str) -> Job:
-        job = self.repository.load(identifier)
-        if job is None:
-            raise KeyError(identifier)
-        return job
+        with self.lock:
+            job = self.repository.load(identifier)
+            if job is None:
+                raise KeyError(identifier)
+            return job
+
+    def all_jobs(self) -> list:
+        with self.lock:
+            return self.repository.list()
 
     def _save(self, job: Job) -> Job:
         with self.lock:
@@ -294,8 +363,10 @@ class JobService:
         return removed
 
     def pending(self) -> int:
-        return sum(1 for job in self.repository.list()
-                   if job.state in {JobState.QUEUED, JobState.RUNNING})
+        with self.lock:
+            return sum(1 for job in self.repository.list()
+                       if job.state in {JobState.QUEUED, JobState.RUNNING})
 
     def queued(self) -> list[Job]:
-        return [job for job in self.repository.list() if job.state is JobState.QUEUED]
+        with self.lock:
+            return [job for job in self.repository.list() if job.state is JobState.QUEUED]

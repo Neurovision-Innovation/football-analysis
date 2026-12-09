@@ -93,6 +93,73 @@ function speedRadius(speed) {
   return Math.max(10, Math.min(22, 14 + speed * 0.6));
 }
 
+const EVENT_COLORS = {
+  goal:'#ffd700', corner_kick:'#ffd700', penalty:'#ff6b6b', free_kick:'#4ecdc4',
+  kick_off:'#4ecdc4', offside:'#ff6b6b', hand_ball:'#ff6b6b', ball_out:'#95a5a6',
+  fault:'#e74c3c', pass:'#4ecdc4', ball_recovery:'#4ecdc4', empty_space:'#ffc768',
+  block_transition:'#4ecdc4',
+};
+const FORMATION_COLORS = {
+  defense_block:'#ff96ae', attacking_block:'#83edab', midfield_block:'#8eafff',
+};
+
+function firstPoint(value) {
+  if (!value) return null;
+  if (point(value)) return value;
+  if (Array.isArray(value) && point(value[0])) return value[0];
+  return null;
+}
+
+function eventLine(ev) {
+  const direct = Array.isArray(ev?.pitch) ? ev.pitch.filter(point) : [];
+  if (direct.length >= 2) return [direct[0], direct[direct.length - 1]];
+  const start = firstPoint(ev?.start_pitch);
+  const end = firstPoint(ev?.end_pitch);
+  return start && end ? [start, end] : null;
+}
+
+function centroid(points) {
+  return [points.reduce((sum, p) => sum + p[0], 0) / points.length,
+    points.reduce((sum, p) => sum + p[1], 0) / points.length];
+}
+
+function convexHull(points) {
+  const ordered = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (ordered.length < 3) return ordered;
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const p of ordered) {
+    while (lower.length >= 2 && cross(lower.at(-2), lower.at(-1), p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const p = ordered[i];
+    while (upper.length >= 2 && cross(upper.at(-2), upper.at(-1), p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+function imageToRadar(image, data, tx) {
+  const [w, h] = data.source.size;
+  if (!w || !h) return null;
+  return [tx.x + image[0] / w * tx.w, tx.y + image[1] / h * tx.h];
+}
+
+function eventMark(ctx, kind, x, y, color, label) {
+  ctx.beginPath();
+  ctx.arc(x, y, 7, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = '#07111b';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  if (label) pill(ctx, String(label).slice(0, 24), x, y - 14, color, 9);
+}
+
 function pitch(ctx,tx,size,footprint,layers) {
   const [length,width] = size;
   ctx.fillStyle = '#152d28';
@@ -131,7 +198,7 @@ function pitch(ctx,tx,size,footprint,layers) {
     for (const end of [0,length]) {
       const depth=Math.min(2,length*.05), half=Math.min(3.66,width*.06);
       const [x,y]=tx.project([end ? end-depth : 0,width/2-half]);
-      ctx.strokeRect(x,y,d*tx.scale,h*2*tx.scale);
+      ctx.strokeRect(x,y,depth*tx.scale,half*2*tx.scale);
     }
   }
   const [cx,cy] = tx.project([length/2,width/2]);
@@ -225,25 +292,72 @@ function drawBallTrail(ctx,tx) {
   ctx.globalAlpha = 1.0;
 }
 
-function drawPersistentEvents(ctx,segment,t,tx,layers) {
+function eventPoint(ev,data,tx) {
+  const pitch = firstPoint(ev?.pitch);
+  if (pitch) return tx.project(pitch);
+  const image = firstPoint(ev?.image);
+  if (image) return imageToRadar(image, data, tx);
+  return null;
+}
+
+function drawPersistentEvents(ctx,segment,t,tx,layers,data) {
   if (layers.events === false) return;
   const evts=segment.events??[];
   const persistenceMs = 3000;
-  const now = t;
   for (const ev of evts) {
     const isActive = ev.start <= t && t < ev.end;
     const justEnded = ev.end < t && (t - ev.end) <= persistenceMs;
     if (!isActive && !justEnded) continue;
-    const pts=ev.pitch??[];
-    if (pts.length) {
-      const [x,y]=tx.project(pts[0]);
-      const colors={goal:'#ffd700',corner_kick:'#ffd700',penalty:'#ff6b6b',free_kick:'#4ecdc4',
-        kick_off:'#4ecdc4',offside:'#ff6b6b',hand_ball:'#ff6b6b',ball_out:'#95a5a6',fault:'#e74c3c'};
-      const alpha = justEnded ? 0.4 : 1.0;
-      ctx.globalAlpha = alpha;
-      eventMark(ctx,ev.kind,x,y,colors[ev.kind]??'#95a5a6',ev.label.slice(0,20));
-      ctx.globalAlpha = 1.0;
+    const point = eventPoint(ev,data,tx);
+    if (!point) continue;
+    const [x,y]=point;
+    ctx.globalAlpha = justEnded ? 0.4 : 1.0;
+    eventMark(ctx,ev.kind,x,y,EVENT_COLORS[ev.kind]??'#95a5a6',ev.label.slice(0,20));
+    ctx.globalAlpha = 1.0;
+  }
+}
+
+function renderFormations(ctx,segment,t,tx,layers) {
+  if (layers.tactics === false) return;
+  for (const fm of segment.formations??[]) {
+    if (!(fm.start <= t && t < fm.end)) continue;
+    const pts=Object.values(fm.pitch_positions??{}).filter(point);
+    if (pts.length<3) continue;
+    const shape=convexHull(pts).map(tx.project);
+    ctx.beginPath();
+    shape.forEach(([x,y],i)=>i===0?ctx.moveTo(x,y):ctx.lineTo(x,y));
+    ctx.closePath();
+    const color=FORMATION_COLORS[fm.kind]??'#95a5a6';
+    ctx.fillStyle=color+'33';
+    ctx.fill();
+    ctx.strokeStyle=color;
+    ctx.lineWidth=1.5;
+    ctx.setLineDash([5,4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (fm.label) {
+      const [x,y]=centroid(shape);
+      pill(ctx,fm.label.slice(0,40),x,y,color,10);
     }
+  }
+}
+
+function renderTactics(ctx,segment,t,tx,layers) {
+  if (layers.tactics === false) return;
+  for (const tac of segment.tactics??[]) {
+    if (!(tac.start <= t && t < tac.end)) continue;
+    const pts=Object.values(tac.pitch_positions??{}).filter(point);
+    if (pts.length<2) continue;
+    ctx.beginPath();
+    pts.forEach((p,i)=>{
+      const [x,y]=tx.project(p);
+      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    });
+    ctx.strokeStyle='#ffd700';
+    ctx.lineWidth=2;
+    ctx.setLineDash([6,4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
   }
 }
 
@@ -253,10 +367,10 @@ function renderPassingLines(ctx,segment,t,tx,layers) {
   for (const ev of evts) {
     if (ev.kind !== 'pass') continue;
     if (ev.start <= t && t < ev.end) {
-      const pts = ev.pitch ?? [];
-      if (pts.length >= 2) {
-        const [x1,y1] = tx.project(pts[0]);
-        const [x2,y2] = tx.project(pts[1]);
+      const line = eventLine(ev);
+      if (line) {
+        const [x1,y1] = tx.project(line[0]);
+        const [x2,y2] = tx.project(line[1]);
         ctx.beginPath();
         ctx.moveTo(x1,y1);
         ctx.lineTo(x2,y2);
@@ -285,9 +399,9 @@ function renderEmptyAreas(ctx,segment,t,tx,layers) {
   for (const ev of evts) {
     if (ev.kind !== 'empty_space') continue;
     if (ev.start <= t && t < ev.end) {
-      const pts = ev.pitch ?? [];
-      if (pts.length) {
-        const [x,y] = tx.project(pts[0]);
+      const p = firstPoint(ev.pitch);
+      if (p) {
+        const [x,y] = tx.project(p);
         ctx.beginPath();
         ctx.arc(x, y, 30 * tx.scale, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(255, 176, 77, 0.3)';
@@ -306,10 +420,10 @@ function renderBlockCorrelations(ctx,segment,t,tx,layers) {
   for (const ev of evts) {
     if (ev.kind !== 'block_transition') continue;
     if (ev.start <= t && t < ev.end) {
-      const pts = ev.pitch ?? [];
-      if (pts.length >= 2) {
-        const [x1,y1] = tx.project(pts[0]);
-        const [x2,y2] = tx.project(pts[1]);
+      const line = eventLine(ev);
+      if (line) {
+        const [x1,y1] = tx.project(line[0]);
+        const [x2,y2] = tx.project(line[1]);
         ctx.beginPath();
         ctx.moveTo(x1,y1);
         ctx.lineTo(x2,y2);
@@ -339,9 +453,9 @@ function renderBallRecovery(ctx,segment,t,tx,layers) {
   for (const ev of evts) {
     if (ev.kind !== 'ball_recovery') continue;
     if (ev.start <= t && t < ev.end || ev.end < t && (t - ev.end) <= persistenceMs) {
-      const pts=ev.pitch??[];
-      if (pts.length) {
-        const [x,y]=tx.project(pts[0]);
+      const p = firstPoint(ev.pitch);
+      if (p) {
+        const [x,y]=tx.project(p);
         ctx.beginPath();
         ctx.arc(x, y, 12 * tx.scale, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(78, 205, 196, 0.6)';
@@ -470,12 +584,12 @@ export function paint(canvas,data,segment,t,view,layers,preview) {
   if (radar) pitch(ctx,tx,data.pitch,frame.footprint,layers);
   ctx.save();
   ctx.beginPath();ctx.rect(tx.x,tx.y,tx.w,tx.h);ctx.clip();
+  renderLandmarks(ctx,data,tx,view,layers);
   if (!radar && !layers.video) {ctx.restore();return;}
   const timed = activeCues(segment,t);
   if (radar) {
-    drawPersistentEvents(ctx,segment,t,tx,layers);
+    drawPersistentEvents(ctx,segment,t,tx,layers,data);
     renderFormations(ctx,segment,t,tx,layers);
-    renderEvents(ctx,segment,t,tx,layers);
     renderTactics(ctx,segment,t,tx,layers);
     renderPassingLines(ctx,segment,t,tx,layers);
     renderEmptyAreas(ctx,segment,t,tx,layers);
@@ -543,5 +657,33 @@ export function paintHeat(canvas,data,observations) {
     halo.addColorStop(0,'rgba(255,176,77,'+Math.min(.85,.2+.65*p.weight/max)+')');
     halo.addColorStop(1,'rgba(255,176,77,0)');
     ctx.fillStyle=halo;ctx.fillRect(x-scale,y-scale,scale*2,scale*2);
+  }
+}
+
+const LANDMARK_COLORS = {calibration: '#8fe1b5', suggestion: '#ffd166'};
+
+export function renderLandmarks(ctx, data, tx, view, layers) {
+  if (!layers || layers.landmarks === false || !Array.isArray(data?.landmarks)) return;
+  const source = data.source?.size ?? [1920, 1080];
+  for (const landmark of data.landmarks) {
+    let at = null;
+    if (view === 'radar') {
+      if (point(landmark.pitch)) at = tx.project(landmark.pitch);
+      else if (point(landmark.image)) {
+        at = [tx.x + landmark.image[0] / source[0] * tx.w,
+              tx.y + landmark.image[1] / source[1] * tx.h];
+      }
+    } else if (point(landmark.image)) {
+      at = tx.project(landmark.image);
+    }
+    if (!at) continue;
+    const color = LANDMARK_COLORS[landmark.source] ?? '#f7fbff';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(at[0] - 5, at[1]); ctx.lineTo(at[0] + 5, at[1]);
+    ctx.moveTo(at[0], at[1] - 5); ctx.lineTo(at[0], at[1] + 5);
+    ctx.stroke();
+    if (landmark.label) pill(ctx, String(landmark.label).slice(0, 40), at[0], at[1] + 12, color, 9);
   }
 }

@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -31,7 +32,7 @@ from .analysis import analyze, analyze_pipe, detector_label
 from .cache import SegmentCache
 from .calibration import suggest_corners
 from .config import Settings
-from .jobs import FileJobRepository, JobService, JobState, TERMINAL
+from .jobs import FileJobRepository, JobService, JobState, TERMINAL, UnreadableJobRecord
 from .llm import Provider, ProviderError, ReportRequest, list_models, write_report
 from .media import media_extension, safe_name
 from .security import AuditLog, BodyLimitMiddleware
@@ -193,6 +194,9 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     app.state.audit = audit
     app.add_middleware(BodyLimitMiddleware, api_limit=settings.api_limit,
                        upload_limit=settings.upload_limit)
+    # Timelines for long matches reach hundreds of megabytes uncompressed;
+    # gzip typically shrinks them 4-5x for browser playback.
+    app.add_middleware(GZipMiddleware, minimum_size=2048)
 
     def budget(expected: int = 0) -> None:
         if directory_size(settings.data_dir) + expected > settings.storage_bytes:
@@ -201,7 +205,15 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     def job_or_404(identifier: str):
         try:
             return service.get(identifier)
-        except (KeyError, ValueError) as exc:
+        except KeyError as exc:
+            raise HTTPException(404) from exc
+        except UnreadableJobRecord as exc:
+            # The record exists but could not be decoded. This is not "missing":
+            # returning 404 here made transient Windows share errors look like a
+            # deleted job to the browser.
+            raise HTTPException(
+                503, "The job record is temporarily unreadable. Retry shortly.") from exc
+        except ValueError as exc:
             raise HTTPException(404) from exc
 
     def source_path(job) -> Path:
@@ -296,7 +308,7 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
 
     @app.get("/api/jobs")
     def jobs():
-        return {"jobs": [job.status() for job in repository.list()]}
+        return {"jobs": [job.status() for job in service.all_jobs()]}
 
     @app.post("/api/jobs/veo", status_code=202)
     def submit_veo(payload: VeoJob):
@@ -422,6 +434,23 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
         if not path.is_file():
             raise HTTPException(404, "The timeline file is missing. The job may have been interrupted—try retrying.")
         return FileResponse(path, media_type="application/json")
+
+    @app.get("/api/jobs/{identifier}/players")
+    def players(identifier: str):
+        """Per-actor report extracted from the finished timeline."""
+        job = job_or_404(identifier)
+        if job.state is not JobState.DONE:
+            raise HTTPException(409, "The timeline is not ready.")
+        path = repository.path(identifier) / "timeline.json"
+        if not path.is_file():
+            raise HTTPException(404, "The timeline file is missing.")
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, "The timeline record is unreadable.") from exc
+        return {"actors": document.get("actors", {}),
+                "players": document.get("players", {}),
+                "landmarks": document.get("landmarks", [])}
 
     @app.post("/api/jobs/{identifier}/cancel", status_code=202)
     def cancel(identifier: str):

@@ -205,3 +205,144 @@ stored under ignored `data/models/` and are not committed.
 - A stale process still owns port 8000 on this host. It is an older build and
   cannot be stopped from the current non-elevated session; use the 8010 shortcut
   or stop it from an elevated shell.
+
+## 2026-12-07 — recording-crash and job-404 fixes
+
+Two runtime failures were reproduced, traced to source, fixed, and both are
+covered by regression tests.
+
+### Reported failures
+
+- Choosing a recording black-screened the review workspace with
+  `Uncaught ReferenceError: d is not defined` from the minified bundle
+  (`index-DeDCDAnO.js:52`).
+- Generating a timeline failed when status polling received
+  `GET /api/jobs/356f04d8100c41388bd24ab92696513f -> 404` while the same job
+  record existed on disk.
+
+### Root causes
+
+1. `src/draw.js` painted goal boxes with `d` and `h`, identifiers declared only
+   inside the preceding `if (layers.lines !== false)` block. Radar painting with
+   the default `layers.goals` therefore threw. The same `paint()` path also
+   called `renderFormations`, `renderEvents` and `renderTactics`, whose
+   definitions were missing from `HEAD`, so fixing only `d`/`h` would have
+   surfaced a second `ReferenceError`.
+2. `FileJobRepository.save()` wrote every process through one shared
+   `job.tmp`, and `load()` was not synchronized with the atomic replace. On
+   Windows a concurrent status poll could observe `FileNotFoundError` or
+   `PermissionError` (WinError 5) mid-replace. `job_or_404` mapped the resulting
+   `ValueError` to 404, so a transient read race looked like a deleted job.
+
+### Changes
+
+- `src/draw.js`: goal boxes use local `depth`/`half`; restored formation and
+  tactic renderers; event rendering uses normalized intervals, pitch points, or
+  image-to-radar fallbacks; removed the duplicate missing event renderer.
+- `src/timeline.js`: normalizes analyzer `start_ms`/`end_ms` records to v2
+  `start`/`end` and gives zero-length observances a short visible span.
+- `src/main.jsx`: passes the live radar zoom/pan refs into `paint()`, so the
+  controls actually redraw the transform.
+- `backend/jobs.py`: per-repository re-entrant lock around save/load/list/delete,
+  unique temporary records, bounded replace/read retries, and an
+  `UnreadableJobRecord` error distinct from a missing job.
+- `backend/server.py`: `/api/jobs` reads through the locked service; corrupt
+  records return 503 instead of 404.
+- `backend/analysis.py`: restored the HOG fallback in `Detector.detect()`
+  (the default path without YOLO weights previously called `None.predict`).
+- Regression tests: `tests/draw.test.js`, interval normalization plus paint
+  coverage in `tests/timeline.test.js`, `tests/test_jobs.py` concurrent
+  save/load/list, `tests/test_server.py` concurrent HTTP polling and corrupt
+  record status, `tests/test_analysis.py` HOG fallback.
+
+### Verification executed
+
+- `tools/run_checks.py`: python-compile, python-tests (132), node-tests (29),
+  frontend-build, cli-analysis and release-manifest all `ok`.
+- Reproduction of the original store race before the fix: concurrent
+  `save()`/`load()` produced 1,753 errors in 3 s. After the fix the live HTTP
+  probe performed 30 status/list polls during continuous record replacement
+  with zero errors.
+- Playwright, current production build, `http://127.0.0.1:8011`:
+  choosing `tests/fixtures/synthetic.mp4` opened the review workspace with
+  notice “Recording opened…”, both canvases painted (1,588 and 222,762 opaque
+  pixels), and zero page/console errors.
+- Restarted the deployed server on `http://127.0.0.1:8010`. It now serves
+  `/assets/index-C651WBEC.js`; the old cached `/assets/index-DeDCDAnO.js`
+  returns 404. `GET /api/jobs/356f04d8…` returns 200 (`state=interrupted`) and
+  `/api/health` reports detector `HOG`.
+- Live generation on the restarted server with the HOG path: submit local
+  `synthetic-smoke-*.mp4` → `state=done`, `progress=1.0`; the returned timeline
+  contained 50 frames and imported through the frontend `importTimeline`
+  validator. The temporary job and source were deleted afterwards.
+
+The browser must hard-refresh once to drop the old `index-DeDCDAnO.js` entry;
+the server no longer serves that asset.
+
+Known external gaps recorded above (real Veo footage, calibration/model quality,
+GPU throughput, multi-tenant/TLS gates) remain unverified.
+
+## 2026-12-08 — parallel coordinator, always-on annotations, player report, LLM model discovery
+
+### Root cause of "nothing after hours of processing"
+
+Every tactical detector (goals, passes, blocks, formations, empty spaces,
+recoveries, transitions) is gated on pitch coordinates, and pitch coordinates
+exist only when calibration succeeds. In the analyzed real match
+(`data/jobs/7433…/timeline.json`, 134 MB, 70,508 frames, 1,445,477 player
+observations) all pitch/projection fields were null because auto-calibration
+failed on follow-cam footage — so every world-space detector correctly
+returned zero and the backend emitted `cues: []`. The data was not lost; the
+features were gated on evidence the run never had.
+
+### Changes
+
+- `backend/pipeline.py` (new): coordinator/worker parallel analysis for CPU
+  (HOG) detectors — deterministic segment planning with warm-up overlap,
+  process-pool dispatch, durable `chunk-<i>.json` checkpoints with resume,
+  actor-identity reconciliation across chunk boundaries, shared compose.
+  YOLO/CUDA stays single-worker (batching saturates the GPU). Small jobs
+  (under `FOOTBALL_ANALYSIS_MIN_FRAMES`, default 1500 sampled frames) stay
+  sequential because process spawn costs more than detection.
+- `backend/analysis.py`: extracted `TrackerState` and `compose_timeline`
+  (byte-identical golden output verified); new always-on annotation layer:
+  per-actor and ball trace cues, camera-shot phase cues, image-space
+  possession spans, image-space pass candidates built on touch events,
+  `landmarks` (calibrated pitch spots projected back to image, or marked
+  calibration suggestions), and a per-actor `players` report (samples,
+  minutes, image/metric distance, top speed, confidence, heat grids).
+  `sha256: "pipe"` placeholder removed — it failed the frontend digest
+  contract; pipe sources now omit the digest.
+- `backend/server.py`: gzip middleware (134 MB timelines shrink ~5x),
+  `GET /api/jobs/{id}/players`.
+- `src/draw.js`: `renderLandmarks` on both video and radar views.
+- `src/main.jsx`: player roster table in the Player report tab (and fixed a
+  `selectedRow` crash the browser check caught); Landmarks layer toggle.
+- `src/Coach.jsx`: configured providers auto-load their model catalogue on
+  selection (llama.cpp default `http://127.0.0.1:8081/v1`); player-report and
+  landmark evidence rows appended to the LLM evidence.
+
+### Verification
+
+- `tools/run_checks.py`: all six gates ok (146 Python tests incl. new
+  `tests/test_report.py`, 29 Node tests, build, CLI analysis, manifest).
+- Golden compare: sequential analyzer output byte-identical after the
+  refactor; parallel 3-worker run equals the golden timeline (positions,
+  timestamps, ball, reconciled actor IDs — zero differences).
+- Live API on port 8010: synthetic job → `done`; timeline served gzip-encoded
+  (27,050 bytes on the wire); `landmarks=7`; `/players` endpoint 200.
+- Playwright against the production build with a content-rich demo timeline:
+  traces, possession, phase, landmark crosses and the pass correlation line
+  render on BOTH the video canvas and the top-down radar (screenshots
+  `reports/ui-final-review.png`, `reports/ui-final-radar-zoom.png`); player
+  roster shows 3 actors with distance/speed/confidence; LLM coach auto-listed
+  `football-vision-2b` from the local llama.cpp service; zero page errors
+  after fixing the crash the check itself caught.
+
+### Remaining limitations
+
+- Auto-calibration on real follow-cam footage remains the blocker for metric
+  outputs; manual four-corner calibration (Calibrate drawing tool) supplies it
+  today. Uncalibrated traces/possession/passes are honest image-space
+  estimates with reduced confidence.
+- Real Veo footage, GPU latency and multi-tenant gates remain unverified.

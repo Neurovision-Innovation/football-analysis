@@ -7,7 +7,6 @@ import os
 import sys
 from pathlib import Path
 
-import av
 import cv2
 import numpy as np
 
@@ -125,6 +124,16 @@ class Detector:
         return detections
 
     def detect(self, frame):
+        if self.model is None:
+            height, width = frame.shape[:2]
+            if height < 128 or width < 64:
+                return []
+            boxes, weights = self.hog.detectMultiScale(
+                frame, winStride=(8, 8), padding=(8, 8), scale=1.08)
+            return [("person", [x, y, x + box_width, y + box_height],
+                     float(min(.95, score / 3)))
+                    for (x, y, box_width, box_height), score in zip(boxes, weights)
+                    if score > .4]
         result = self.model.predict(
             frame, conf=self.confidence, imgsz=self.imgsz, max_det=80,
             device=self.device, half=self.device.startswith("cuda"), verbose=False)[0]
@@ -134,6 +143,103 @@ class Detector:
             if name in {"person", "player", "goalkeeper", "referee", "sports ball", "ball"}:
                 detections.append((name, box.xyxy[0].tolist(), float(box.conf.item())))
         return detections
+
+
+class TrackerState:
+    """Mutable tracking state for one analysis pass (file mode).
+
+    Holds actors, votes and ball tracks exactly as the original file-mode
+    ``collect`` closure did, so sequential and parallel pipelines share one
+    implementation.
+    """
+
+    def __init__(self, *, scale, width, height, teams, offset=0.0, duration=0.0,
+                 report=None, check_cancelled=None):
+        self.scale = scale
+        self.width = width
+        self.height = height
+        self.teams = teams
+        self.offset = offset
+        self.duration = duration
+        self.report = report or (lambda *_: None)
+        self.check_cancelled = check_cancelled or (lambda: False)
+        self.actors = {}
+        self.tracks = {}
+        self.votes = {}
+        self.role_votes = {}
+        self.ball_tracks = {}
+        self.count = 0
+        self.frames = []
+
+    def collect(self, t, arr, shot, active, detections):
+        scale, teams = self.scale, self.teams
+        people = []
+        balls = []
+        for name, box, confidence in detections:
+            if name in {"ball", "sports ball"}:
+                balls.append((box, confidence))
+                continue
+            x = float((box[0] + box[2]) / 2 / scale)
+            y = float((box[1] + box[3]) / 2 / scale)
+            people.append((x, y, box, confidence, name))
+        self.tracks = {key: value for key, value in self.tracks.items() if t - value[1] <= 420}
+        matches = assign(people, self.tracks, t, math.hypot(self.width, self.height) * .045)
+        players = {}
+        for j, (x, y, box, confidence, name) in enumerate(people):
+            actor = matches.get(j)
+            if actor is None:
+                self.count += 1
+                actor = f"p{self.count}"
+                self.actors[actor] = {"label": f"P{self.count}", "team": None, "role": name}
+                self.votes[actor] = {}
+                self.role_votes[actor] = {}
+            team = color_team(arr, box, teams)
+            if team and name != "referee":
+                self.votes[actor][team] = self.votes[actor].get(team, 0) + 1
+            role = "referee" if name == "referee" else "goalkeeper" if name == "goalkeeper" else "player" if name in {"person", "player"} else (name or "unknown")
+            if team is None and role == "player" and dark_official(arr, box):
+                role = "referee"
+            self.actors[actor]["role"] = role
+            self.role_votes[actor][role] = self.role_votes[actor].get(role, 0) + 1
+            xy = [round(x, 2), round(y, 2)]
+            field_xy = project(xy, active)
+            prev_track = self.tracks.get(actor)
+            speed = None
+            if field_xy is not None and prev_track and prev_track[2] is not None:
+                elapsed = (t - prev_track[1]) / 1000
+                if 0 < elapsed <= .35:
+                    speed = math.dist(field_xy, prev_track[2]) / elapsed * 3.6
+                    speed = round(speed, 1) if speed <= 39 else None
+            self.tracks[actor] = (xy, t, field_xy, shot)
+            players[actor] = {"image": xy, "pitch": field_xy, "speed": speed, "confidence": round(confidence, 3)}
+        ball = None
+        ball_track = self.ball_tracks.get("ball")
+        if balls:
+            box, confidence = max(balls, key=lambda item: item[1])
+            ball_xy = [round((box[0] + box[2]) / 2 / scale, 2), round((box[1] + box[3]) / 2 / scale, 2)]
+            field_xy = project(ball_xy, active)
+            speed = None
+            if field_xy is not None and ball_track and 0 < (t - ball_track[-1][0]) / 1000 <= .35:
+                elapsed = (t - ball_track[-1][0]) / 1000
+                speed = math.dist(field_xy, ball_track[-1][1]) / elapsed * 3.6
+                speed = round(speed, 1) if speed <= 39 else None
+            if field_xy is not None:
+                self.ball_tracks.setdefault("ball", []).append((t, field_xy))
+            ball = {"image": ball_xy, "pitch": field_xy, "status": "observed",
+                    "confidence": round(confidence, 3), "speed": speed,
+                    "size_px": round(max(box[2] - box[0], box[3] - box[1]), 2)}
+        frame = {"t": t, "shot": shot, "players": players, "ball": ball,
+                 "footprint": None if active is None else active[1],
+                 "projection": None if active is None else {
+                     "pitch": active[0].flatten().tolist(),
+                     "image": np.linalg.inv(active[0]).flatten().tolist(),
+                 }}
+        self.frames.append(frame)
+        if len(self.frames) % 8 == 1:
+            self.check_cancelled()
+            self.report(round(min(.98, (t - self.offset) / self.duration), 3) if self.duration else 0,
+                        f"Analyzing {round((t - self.offset) / 1000, 1)} s")
+        return frame
 
 
 def fit_calibration(calibration, width, height, pitch, offset):
@@ -551,6 +657,8 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
     ``pipe_spec`` is ``(width, height, fps)`` for pipe mode, or ``None`` for
     file mode.
     """
+    import av
+
     def check_cancelled():
         if should_cancel is not None and should_cancel():
             raise AnalysisCancelled()
@@ -926,77 +1034,12 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                 # sequential decoding (slower but works everywhere).
                 pass
 
+            state = TrackerState(scale=scale, width=width, height=height, teams=teams,
+                                 offset=offset, duration=duration,
+                                 report=report, check_cancelled=check_cancelled)
+
             def collect(t, arr, shot, active, detections):
-                nonlocal tracks, count
-                people = []
-                balls = []
-                for name, box, confidence in detections:
-                    if name in {"ball", "sports ball"}:
-                        balls.append((box, confidence))
-                        continue
-                    x = float((box[0] + box[2]) / 2 / scale)
-                    y = float((box[1] + box[3]) / 2 / scale)
-                    people.append((x, y, box, confidence, name))
-                tracks = {key: value for key, value in tracks.items() if t - value[1] <= 420}
-                matches = assign(people, tracks, t, math.hypot(width, height) * .045)
-                players = {}
-                for j, (x, y, box, confidence, name) in enumerate(people):
-                    actor = matches.get(j)
-                    if actor is None:
-                        count += 1
-                        actor = f"p{count}"
-                        actors[actor] = {"label": f"P{count}", "team": None, "role": name}
-                        votes[actor] = {}
-                        role_votes[actor] = {}
-                    team = color_team(arr, box, teams)
-                    if team and name != "referee":
-                        votes[actor][team] = votes[actor].get(team, 0) + 1
-                    role = "referee" if name == "referee" else "goalkeeper" if name == "goalkeeper" else "player" if name in {"person", "player"} else (name or "unknown")
-                    if team is None and role == "player" and dark_official(arr, box):
-                        role = "referee"
-                    actors[actor]["role"] = role
-                    role_votes[actor][role] = role_votes[actor].get(role, 0) + 1
-                    xy = [round(x, 2), round(y, 2)]
-                    field_xy = project(xy, active)
-                    prev_track = tracks.get(actor)
-                    speed = None
-                    if field_xy is not None and prev_track and prev_track[2] is not None:
-                        elapsed = (t - prev_track[1]) / 1000
-                        if 0 < elapsed <= .35:
-                            speed = math.dist(field_xy, prev_track[2]) / elapsed * 3.6
-                            speed = round(speed, 1) if speed <= 39 else None
-                    tracks[actor] = (xy, t, field_xy, shot)
-                    players[actor] = {"image": xy, "pitch": field_xy, "speed": speed, "confidence": round(confidence, 3)}
-                ball = None
-                ball_track = ball_tracks.get("ball")
-                if balls:
-                    box, confidence = max(balls, key=lambda item: item[1])
-                    ball_xy = [round((box[0] + box[2]) / 2 / scale, 2), round((box[1] + box[3]) / 2 / scale, 2)]
-                    field_xy = project(ball_xy, active)
-                    speed = None
-                    if field_xy is not None and ball_track and 0 < (t - ball_track[-1][0]) / 1000 <= .35:
-                        elapsed = (t - ball_track[-1][0]) / 1000
-                        speed = math.dist(field_xy, ball_track[-1][1]) / elapsed * 3.6
-                        speed = round(speed, 1) if speed <= 39 else None
-                    if field_xy is not None:
-                        if "ball" not in ball_tracks:
-                            ball_tracks["ball"] = []
-                        ball_tracks["ball"].append((t, field_xy))
-                    ball = {"image": ball_xy, "pitch": field_xy, "status": "observed",
-                            "confidence": round(confidence, 3), "speed": speed,
-                            "size_px": round(max(box[2] - box[0], box[3] - box[1]), 2)}
-                frame = {"t": t, "shot": shot, "players": players, "ball": ball,
-                         "footprint": None if active is None else active[1],
-                         "projection": None if active is None else {
-                             "pitch": active[0].flatten().tolist(),
-                             "image": np.linalg.inv(active[0]).flatten().tolist(),
-                         }}
-                frames.append(frame)
-                if len(frames) % 8 == 1:
-                    check_cancelled()
-                    report(round(min(.98, (t - offset) / duration), 3) if duration else 0,
-                           f"Analyzing {round((t - offset) / 1000, 1)} s")
-                return frame
+                return state.collect(t, arr, shot, active, detections)
 
             for frame in container.decode(stream):
                 check_cancelled()
@@ -1034,6 +1077,9 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                         collect(item_t, item_arr, item_shot, item_active, frame_detections)
                     pending.clear()
                 continue
+            actors, tracks, votes, role_votes = (state.actors, state.tracks,
+                                                 state.votes, state.role_votes)
+            ball_tracks, frames, count = state.ball_tracks, state.frames, state.count
     if pending:
         detections = detector.detect_batch([item[1] for item in pending])
         for (item_t, item_arr, item_shot, item_active), frame_detections in zip(pending, detections):
@@ -1042,6 +1088,329 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
         pending.clear()
     if not frames:
         raise ValueError("No timestamped video frames could be decoded.")
+    landmark_candidates = []
+    if calib is None and auto_calib and auto_calib.get("image"):
+        landmark_candidates = [{"corners": auto_calib["image"],
+                                "confidence": 0.4 if pipe_spec is None else 0.4}]
+    return compose_timeline(frames, actors, votes, role_votes, ball_tracks,
+                            calibration=calib, model_path=model_path,
+                            pitch=pitch, teams=teams, offset=offset,
+                            duration_s=(duration if pipe_spec is None
+                                        else float(options.get("duration", 0))),
+                            sample_hz=sample, width=width, height=height,
+                            path=path, pipe_mode=pipe_spec is not None,
+                            title=options.get("title")
+                            or (path.stem if path else "pipe-source"),
+                            landmark_candidates=landmark_candidates)
+
+
+def detect_passing_image(ball_tracks, frames, width, height,
+                         threshold_px=0.045, max_seconds=2.0):
+    """Image-space pass candidates for footage without calibration.
+
+    Passes are modeled as touches: the ball observed near player A, then in
+    flight, then near player B. Consecutive-sample windows can never see a
+    pass because mid-flight samples are close to nobody, so proximity is
+    evaluated per sample and flights are bridged up to ``max_seconds``.
+    Thresholds scale with the frame diagonal; candidates carry reduced
+    confidence because metric verification is impossible.
+    """
+    trail = ball_tracks.get("ball_image") or []
+    if len(trail) < 2:
+        return []
+    diagonal = math.hypot(width, height)
+    near = diagonal * threshold_px
+    players_by_t = {frame["t"]: frame.get("players", {}) for frame in frames}
+
+    touches = []  # [actor, first_t, last_t, first_xy, last_xy]
+    for t, xy in trail:
+        actor = _nearest_actor(players_by_t.get(t, {}), xy, near)
+        if not actor:
+            continue
+        if touches and touches[-1][0] == actor:
+            touches[-1][2] = t
+            touches[-1][4] = xy
+        else:
+            touches.append([actor, t, t, xy, xy])
+
+    passes = []
+    for current, following in zip(touches, touches[1:]):
+        actor_a, start_a, _end_a, _first_a, xy_a = current
+        actor_b, _start_b, end_b, xy_b, _last_b = following
+        if actor_a == actor_b:
+            continue
+        gap = (end_b - start_a) / 1000.0
+        if not 0 < gap <= max_seconds:
+            continue
+        dist = math.dist(xy_a, xy_b)
+        if dist < diagonal * 0.04:
+            continue
+        speed = dist / gap
+        if speed < diagonal * 0.03 or speed > diagonal * 0.9:
+            continue
+        passes.append({
+            "id": f"pass-img-{end_b}",
+            "kind": "pass",
+            "label": "Pass (image-space)",
+            "start_ms": start_a,
+            "end_ms": end_b,
+            "from_actor": actor_a,
+            "to_actor": actor_b,
+            "confidence": 0.4,
+        })
+    return passes
+
+
+def _nearest_actor(players, xy, radius):
+    best, best_dist = None, radius
+    for actor, player in players.items():
+        image = player.get("image")
+        if not image:
+            continue
+        distance = math.dist(image, xy)
+        if distance < best_dist:
+            best, best_dist = actor, distance
+    return best
+
+
+def compute_player_stats(frames, actors, calibration, width, height):
+    """Per-actor report: presence, distance, speeds, confidence and heat.
+
+    Distances stay in pixels unless a calibrated pitch projection exists, in
+    which case ``distance_m`` and metric heat are populated as well. Nothing
+    here invents metres the footage cannot support.
+    """
+    stats: dict[str, dict] = {}
+    previous: dict[str, tuple] = {}
+    grid_w, grid_h = 8, 5
+    pitch_grid_w, pitch_grid_h = 12, 8
+    for frame in frames:
+        t = frame["t"]
+        for actor, player in frame.get("players", {}).items():
+            row = stats.get(actor)
+            if row is None:
+                row = stats[actor] = {
+                    "samples": 0, "first_ms": t, "last_ms": t,
+                    "distance_px": 0.0, "distance_m": 0.0,
+                    "top_speed_kmh": None, "confidence_sum": 0.0,
+                    "heat": [[0] * grid_w for _ in range(grid_h)],
+                    "heat_pitch": [[0] * pitch_grid_w for _ in range(pitch_grid_h)],
+                }
+            row["samples"] += 1
+            row["last_ms"] = max(row["last_ms"], t)
+            row["first_ms"] = min(row["first_ms"], t)
+            confidence = player.get("confidence")
+            if isinstance(confidence, (int, float)) and math.isfinite(confidence):
+                row["confidence_sum"] += float(confidence)
+            image = player.get("image")
+            pitch_xy = player.get("pitch")
+            prev = previous.get(actor)
+            if prev is not None:
+                (prev_t, prev_image, prev_pitch) = prev
+                elapsed = (t - prev_t) / 1000.0
+                if 0 < elapsed <= 0.35:
+                    if image and prev_image:
+                        row["distance_px"] += math.dist(image, prev_image)
+                    if pitch_xy and prev_pitch:
+                        row["distance_m"] += math.dist(pitch_xy, prev_pitch)
+            previous[actor] = (t, image, pitch_xy)
+            speed = player.get("speed")
+            if isinstance(speed, (int, float)) and math.isfinite(speed) and \
+                    (row["top_speed_kmh"] is None or speed > row["top_speed_kmh"]):
+                row["top_speed_kmh"] = round(float(speed), 1)
+            if image:
+                gx = min(grid_w - 1, max(0, int(image[0] / max(1.0, width / grid_w))))
+                gy = min(grid_h - 1, max(0, int(image[1] / max(1.0, height / grid_h))))
+                row["heat"][gy][gx] += 1
+            if pitch_xy:
+                px = min(pitch_grid_w - 1, max(0, int(pitch_xy[0] / 105 * pitch_grid_w)))
+                py = min(pitch_grid_h - 1, max(0, int(pitch_xy[1] / 68 * pitch_grid_h)))
+                row["heat_pitch"][py][px] += 1
+    report = {}
+    for actor, row in stats.items():
+        if not row["samples"]:
+            continue
+        registry = actors.get(actor, {})
+        entry = {
+            "samples": row["samples"],
+            "first_ms": row["first_ms"],
+            "last_ms": row["last_ms"],
+            "minutes": round((row["last_ms"] - row["first_ms"]) / 60000.0, 2),
+            "distance_px": round(row["distance_px"], 1),
+            "top_speed_kmh": row["top_speed_kmh"],
+            "avg_confidence": round(row["confidence_sum"] / row["samples"], 3),
+            "team": registry.get("team"),
+            "role": registry.get("role"),
+            "formation_role": registry.get("formation_role"),
+            "heat": row["heat"],
+        }
+        if calibration is not None and row["distance_m"] > 0:
+            entry["distance_m"] = round(row["distance_m"], 1)
+            entry["heat_pitch"] = row["heat_pitch"]
+        report[actor] = entry
+    return report
+
+
+def build_traces(frames, actors, calibration, window_ms=60000, max_points=120,
+                 max_actors=16):
+    """Per-actor path cues so every analysis shows tracking without setup.
+
+    Traces are image-space polylines; when calibration is active the pitch
+    projection is attached as well, so the same cue renders on the radar.
+    """
+    by_actor: dict[str, list] = {}
+    ball_rows = []
+    for frame in frames:
+        t = frame["t"]
+        for actor, player in frame.get("players", {}).items():
+            image = player.get("image")
+            if image:
+                by_actor.setdefault(actor, []).append(
+                    (t, image, player.get("pitch")))
+        ball = frame.get("ball")
+        if ball and ball.get("image"):
+            ball_rows.append((t, ball["image"], ball.get("pitch")))
+
+    def emit(rows, identifier, label):
+        cues = []
+        buckets: dict[int, list] = {}
+        for row in rows:
+            buckets.setdefault(int(row[0] // window_ms), []).append(row)
+        for window in sorted(buckets):
+            rows_in = buckets[window]
+            if len(rows_in) < 3:
+                continue
+            step = max(1, len(rows_in) // max_points)
+            sampled = rows_in[::step][:max_points]
+            pitch_points = [row[2] for row in sampled]
+            geometry = {"image": [row[1] for row in sampled]}
+            if calibration is not None and all(pitch_points):
+                geometry["pitch"] = [list(p) for p in pitch_points]
+            cues.append({
+                "id": f"{identifier}-{window}",
+                "kind": "line",
+                "label": label,
+                "start": sampled[0][0],
+                "end": sampled[-1][0] + 500,
+                "geometry": geometry,
+            })
+        return cues
+
+    cues = []
+    ranked = sorted(by_actor, key=lambda actor: -len(by_actor[actor]))[:max_actors]
+    for actor in ranked:
+        label = actors.get(actor, {}).get("label") or actor
+        cues.extend(emit(by_actor[actor], f"trace-{actor}", f"{label} path"))
+    cues.extend(emit(ball_rows, "trace-ball", "Ball path"))
+    return cues
+
+
+def build_shot_phases(frames, max_phases=500):
+    """Camera-shot spans as phase cues; available on every source."""
+    cues = []
+    current_shot = None
+    start = None
+    last = None
+    for frame in frames:
+        shot = frame.get("shot", 0)
+        if current_shot is None or shot != current_shot:
+            if current_shot is not None and last is not None:
+                cues.append((current_shot, start, last))
+            current_shot = shot
+            start = frame["t"]
+        last = frame["t"]
+    if current_shot is not None and last is not None:
+        cues.append((current_shot, start, last))
+    if len(cues) > max_phases:
+        cues = sorted(cues, key=lambda row: row[1] - row[0], reverse=True)[:max_phases]
+        cues.sort(key=lambda row: row[1])
+    return [{"id": f"phase-shot-{shot}", "kind": "phase",
+             "label": f"Camera shot {shot + 1}", "start": float(start),
+             "end": float(end) + 500}
+            for shot, start, end in cues]
+
+
+def build_possession(frames, width, height, max_cues=400, min_duration_ms=1500):
+    """Nearest-actor-to-ball spans as tag cues (image-space, low confidence)."""
+    radius = math.hypot(width, height) * 0.06
+    spans: list[tuple[str, int, int]] = []
+    current_actor = None
+    start = None
+    last = None
+    for frame in frames:
+        ball = frame.get("ball")
+        actor = None
+        if ball and ball.get("image"):
+            actor = _nearest_actor(frame.get("players", {}), ball["image"], radius)
+        if actor != current_actor:
+            if current_actor and last is not None and last - start >= min_duration_ms:
+                spans.append((current_actor, start, last))
+            current_actor = actor
+            start = frame["t"] if actor else None
+        if actor:
+            last = frame["t"]
+    if current_actor and last is not None and last - start >= min_duration_ms:
+        spans.append((current_actor, start, last))
+    spans.sort(key=lambda row: row[2] - row[1], reverse=True)
+    spans = spans[:max_cues]
+    spans.sort(key=lambda row: row[1])
+    return [{"id": f"possession-{actor}-{start}", "kind": "tag",
+             "label": f"Possession {actor}", "start": float(start),
+             "end": float(end) + 500, "note": "Nearest actor to the ball (image-space)."}
+            for actor, start, end in spans]
+
+
+def build_landmarks(calibration, candidates, pitch):
+    """Pitch landmarks when calibrated; suggested corner candidates otherwise."""
+    landmarks = []
+    if calibration is not None:
+        matrix, field, start, end, boundary = calibration
+        inverse = np.linalg.inv(matrix)
+
+        def to_image(point_xy):
+            projected = cv2.perspectiveTransform(
+                np.array([[point_xy]], dtype=np.float64), inverse)[0, 0]
+            return [round(float(projected[0]), 2), round(float(projected[1]), 2)]
+
+        length, width = pitch
+        spots = {
+            "corner-tl": [0.0, 0.0], "corner-tr": [length, 0.0],
+            "corner-br": [length, width], "corner-bl": [0.0, width],
+            "center": [length / 2, width / 2],
+            "penalty-left": [11.0, width / 2],
+            "penalty-right": [length - 11.0, width / 2],
+        }
+        for name, point_xy in spots.items():
+            landmarks.append({
+                "id": f"landmark-{name}", "label": name.replace("-", " ").title(),
+                "pitch": list(point_xy), "image": to_image(point_xy),
+                "source": "calibration", "confidence": 1.0,
+            })
+        return landmarks
+    for index, candidate in enumerate(candidates or []):
+        corners = candidate.get("corners") if isinstance(candidate, dict) else None
+        if not corners:
+            continue
+        confidence = float(candidate.get("confidence", 0) or 0)
+        for position, corner in enumerate(corners):
+            landmarks.append({
+                "id": f"landmark-suggest-{index}-{position}",
+                "label": f"Suggested corner {position + 1}",
+                "image": [round(float(corner[0]), 2), round(float(corner[1]), 2)],
+                "source": "suggestion", "confidence": round(confidence, 3),
+            })
+    return landmarks
+
+
+def compose_timeline(frames, actors, votes, role_votes, ball_tracks, *,
+                     calibration, model_path, pitch, teams, offset,
+                     duration_s, sample_hz, width, height, path, pipe_mode,
+                     title, landmark_candidates=None):
+    """Turn collected frames into the final timeline v2 document.
+
+    Shared by the sequential analyzer and the parallel coordinator, so both
+    paths run identical post-detection and emit the identical schema.
+    """
     for actor, evidence in votes.items():
         ranked = sorted(evidence.items(), key=lambda item:item[1], reverse=True)
         if ranked and ranked[0][1] >= 3 and ranked[0][1] / sum(evidence.values()) >= .75:
@@ -1054,10 +1423,6 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
     # Jersey re-identification across camera cuts
     # When shot changes, tracks.clear() loses all actor IDs.
     # We try to re-identify actors by matching pitch position + team color.
-    actors_by_frame: dict[int, dict] = {}
-    for f in frames:
-        actors_by_frame[f["t"]] = f.get("players", {})
-
     # Group frames by shot
     shot_groups: dict[int, list] = {}
     for f in frames:
@@ -1124,7 +1489,6 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
     # Formation role classification across frames (after re-ID remapping so
     # actor IDs are stable across camera cuts)
     formation_role_votes: dict[str, dict[str, int]] = {}
-    calibration_active = calib is not None
     for f in frames:
         players = f.get("players", {})
         frame_roles = formation.classify_formation_roles(players, pitch, teams)
@@ -1137,14 +1501,18 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
             actors[actor]["formation_role"] = ranked[0][0]
 
     # Event detection
-    detected_events = events.detect_events(frames, pitch, teams, calibration_active)
+    calib_active = calibration is not None
+    detected_events = events.detect_events(frames, pitch, teams, calib_active)
 
     # Formation block detection and transitions
     detected_blocks = formation.detect_blocks(frames, pitch)
     detected_transitions = formation.detect_transitions(detected_blocks)
 
-    # Passing detection
-    detected_passes = detect_passing(ball_tracks, frames, pitch)
+    # Passing detection: metric when calibrated, image-space candidates otherwise
+    if calib_active:
+        detected_passes = detect_passing(ball_tracks, frames, pitch)
+    else:
+        detected_passes = detect_passing_image(ball_tracks, frames, width, height)
 
     # Empty space detection
     detected_empty_areas = detect_empty_spaces(frames, pitch)
@@ -1160,26 +1528,46 @@ def _analyze_source(pipe_spec, path, options, report=lambda *_: None,
                  list(detected_block_transitions) + list(detected_recoveries)
     all_events.sort(key=lambda e: e["start_ms"])
 
-    if pipe_spec is not None:
-        duration = float(options.get("duration", 0)) or frames[-1]["t"] / 1000
-        end = max(offset + 1, round(duration * 1000 + offset), frames[-1]["t"] + round(1000/sample))
+    # Annotations that exist on every analysis, calibrated or not: actor and
+    # ball traces, camera-shot phases, and image-space possession spans.
+    cues = build_traces(frames, actors, calibration)
+    cues.extend(build_shot_phases(frames))
+    cues.extend(build_possession(frames, width, height))
+    cues = cues[:10000]
+
+    # Player report and landmarks
+    player_report = compute_player_stats(frames, actors, calibration, width, height)
+    landmarks = build_landmarks(calibration, landmark_candidates, pitch)
+
+    if pipe_mode:
+        duration = float(duration_s) or frames[-1]["t"] / 1000
+        end = max(offset + 1, round(duration * 1000 + offset), frames[-1]["t"] + round(1000/sample_hz))
     else:
-        end = max(offset + 1, round(duration + offset), frames[-1]["t"] + round(1000/sample))
-    title = options.get("title") or (path.stem if path else "pipe-source")
+        end = max(offset + 1, round(duration_s + offset), frames[-1]["t"] + round(1000/sample_hz))
+    # Cue intervals must stay inside the segment or the frontend validator
+    # rejects the whole timeline.
+    clipped = []
+    for cue in cues:
+        cue["end"] = min(float(cue["end"]), float(end))
+        if cue["end"] > cue["start"]:
+            clipped.append(cue)
+    cues = clipped
     coverage = ("YOLO actor and image-ball candidates." if model_path else
                 "CPU HOG people candidates. Configure local YOLO weights for ball detection.")
-    if calib is None:
-        coverage += " No validated pitch calibration. World positions and speeds are unavailable."
+    if not calib_active:
+        coverage += " No validated pitch calibration. World positions and speeds are unavailable; " \
+                    "traces, possession and passes are image-space estimates."
     else:
         coverage += " Fixed calibration is limited to the selected interval and retained shot."
     source_info = {"size":[width,height],"offset":offset,
-                   "sha256":probe_hash(path) if path else "pipe",
+                   "sha256":probe_hash(path) if path else None,
                    "fingerprint":sampled_fingerprint(path) if path else None}
     return {"schema":"neurovision.football-timeline","version":2,"title":title,"coverage":coverage,
             "source":source_info,
             "pitch":pitch,"teams":teams,"actors":actors,
+            "landmarks":landmarks,"players":player_report,
             "segments":[{"id":"match","title":"Full source","start":offset,"end":end,
-                         "cues":[],"events":all_events,
+                         "cues":cues,"events":all_events,
                          "formations":detected_blocks,"tactics":detected_transitions,
                          "frames":frames}]}
 

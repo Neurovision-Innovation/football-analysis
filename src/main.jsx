@@ -12,7 +12,7 @@ import './style.css';
 
 const baseLayers={video:true,players:true,speeds:true,tactics:true,ball:true,footprint:true,
   referee:true,goals:true,areas:true,lines:true,marks:true,tags:true,annotations:true,metadata:true,
-  trails:true};
+  trails:true,landmarks:true};
 const pointsNeeded={attack:2,defence:2,buildup:2,recovery:2,transition:2,pass:2,lane:2,
   space:3,hole:3,highlight:1,tag:1,ball:1,phase:0,calibrate:4,
   mark:1,line:2,area:3,description:0};
@@ -77,6 +77,12 @@ function Report({data,onIdentity}) {
   const selected=Object.hasOwn(data.actors,actor)?actor:actorList[0];
   const canvas=useRef();
   const result=useMemo(()=>stats(data,selected),[data,selected]);
+  const roster=useMemo(()=>{
+    const rows=Object.entries(data.players??{}).map(([id,row])=>({id,...row}));
+    rows.sort((a,b)=>(b.minutes??-1)-(a.minutes??-1)||(b.samples??0)-(a.samples??0));
+    return rows;
+  },[data]);
+  const selectedRow=roster.find(row=>row.id===selected);
   useEffect(()=>{
     if(!canvas.current)return;
     const show=()=>paintHeat(canvas.current,data,result.cells);
@@ -86,6 +92,19 @@ function Report({data,onIdentity}) {
   },[data,result]);
   return <section className="card report">
     <div className="panel-title"><div><h2>Player analysis</h2><p>{data.title}</p></div><button onClick={()=>window.print()}>Print report</button></div>
+    {roster.length>0&&<table className="roster">
+      <thead><tr><th>Player</th><th>Team</th><th>Role</th><th>Minutes</th><th>Samples</th>
+        <th>Distance</th><th>Top speed</th><th>Confidence</th></tr></thead>
+      <tbody>
+        {roster.map(row=><tr key={row.id} onClick={()=>setActor(row.id)} aria-current={row.id===selected}>
+          <td>{data.actors[row.id]?.shirt!=null?'#'+data.actors[row.id].shirt+' · ':''}{data.actors[row.id]?.label??row.id}</td>
+          <td>{row.team??'—'}</td><td>{[row.formation_role,row.role].filter(Boolean).join(' / ')||'—'}</td>
+          <td>{row.minutes!=null?row.minutes.toFixed(2):'—'}</td><td>{row.samples}</td>
+          <td>{row.distance_m!=null?row.distance_m.toFixed(1)+' m':row.distance_px!=null?row.distance_px.toFixed(0)+' px':'—'}</td>
+          <td>{row.top_speed_kmh!=null?row.top_speed_kmh.toFixed(1)+' km/h':'—'}</td>
+          <td>{row.avg_confidence!=null?row.avg_confidence.toFixed(2):'—'}</td></tr>)}
+      </tbody>
+    </table>}
     <div className="report-grid"><div>
       <label className="field">Select player<select value={selected??''} onChange={e=>setActor(e.target.value)}>
         {!actorList.length&&<option value="">No tracks available</option>}
@@ -100,6 +119,11 @@ function Report({data,onIdentity}) {
         <dt>Accepted track distance</dt><dd>{result.measured?result.distance.toFixed(1)+' m':'Unavailable'}</dd>
         <dt>Linked metric observations</dt><dd>{result.measured.toFixed(1)} s</dd>
         <dt>Track observations</dt><dd>{result.valid}</dd></dl>
+      {selectedRow&&<dl><dt>Analyzer samples</dt><dd>{selectedRow.samples}</dd>
+        <dt>Analyzer distance</dt><dd>{selectedRow.distance_m!=null?selectedRow.distance_m.toFixed(1)+' m':selectedRow.distance_px!=null?selectedRow.distance_px.toFixed(0)+' px (image-space)':'Unavailable'}</dd>
+        <dt>Analyzer top speed</dt><dd>{selectedRow.top_speed_kmh!=null?selectedRow.top_speed_kmh.toFixed(1)+' km/h':'Unavailable'}</dd>
+        <dt>Average confidence</dt><dd>{selectedRow.avg_confidence!=null?selectedRow.avg_confidence.toFixed(3):'—'}</dd>
+        <dt>Role</dt><dd>{[selectedRow.formation_role,selectedRow.role].filter(Boolean).join(' / ')||'—'}</dd></dl>}
       <p className="muted">{data.coverage}</p>
     </div><div><h3>Observed positions</h3><canvas ref={canvas} className="heat" aria-label="Player heat map"/>
       <p className="muted">{result.cells.length?'Heat intensity represents the number of accepted position samples.':'Metric position samples are unavailable.'}</p>
@@ -146,10 +170,10 @@ function Studio() {
   function render(t) {
     const s=renderState.current;
     if(!s?.data||!s.segment)return;
-    const layers=s.identityBlocked?{...s.layers,players:false,tactics:false,ball:false,footprint:false}:s.layers;
-    // Pass radar transform state into layers for paint
-    if(s.radarZoom!=null) layers.radarZoom=s.radarZoom;
-    if(s.radarPan!=null) layers.radarPan=s.radarPan;
+    const layers={...s.layers,
+      ...(s.identityBlocked?{players:false,tactics:false,ball:false,footprint:false}:{}),
+      // Pass the live radar transform refs so zoom, pan and reset take effect.
+      radarZoom:radarZoom.current,radarPan:radarPan.current};
     for(const [ref,view] of [[videoCanvas,'video'],[radar,'radar']]){
       if(ref.current)paint(ref.current,s.data,s.segment,t,view,layers,s.drawing);
     }
@@ -840,7 +864,7 @@ function Studio() {
           </div>
           <div className="layers">{Object.entries({players:'Players',speeds:'Speeds',tactics:'Tactics',ball:'Ball',
             footprint:'Camera area',referee:'Referee',goals:'Goals',areas:'Areas',lines:'Lines',
-            marks:'Marks',tags:'Tags',annotations:'Annotations',metadata:'Metadata',trails:'Trails'}).map(([k,name])=>
+            marks:'Marks',tags:'Tags',annotations:'Annotations',metadata:'Metadata',trails:'Trails',landmarks:'Landmarks'}).map(([k,name])=>
             <label key={k}><input type="checkbox" checked={layers[k]} onChange={e=>setLayers({...layers,[k]:e.target.checked})}/>{name}</label>)}</div>
         </section>
         <div className="workspace">

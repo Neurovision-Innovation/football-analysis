@@ -101,6 +101,51 @@ class ServerTests(unittest.TestCase):
                     "path": "../outside.mp4", "options": {}})
                 self.assertEqual(response.status_code, 403)
 
+    def test_status_survives_concurrent_job_record_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            with TestClient(app) as client:
+                job = app.state.service.create({"filename": "race.mp4"}, {})
+                stop = threading.Event()
+                failures = []
+
+                def writer():
+                    try:
+                        index = 0
+                        while not stop.is_set():
+                            job.progress = (index % 100) / 100
+                            job.message = f"frame {index}"
+                            app.state.repository.save(job)
+                            index += 1
+                    except BaseException as exc:  # pragma: no cover - failure path
+                        failures.append(exc)
+
+                thread = threading.Thread(target=writer)
+                thread.start()
+                try:
+                    for _ in range(120):
+                        status = client.get(f"/api/jobs/{job.id}")
+                        self.assertEqual(status.status_code, 200)
+                        listing = client.get("/api/jobs")
+                        self.assertEqual(listing.status_code, 200)
+                        self.assertIn(job.id, {row["id"] for row in listing.json()["jobs"]})
+                finally:
+                    stop.set()
+                    thread.join(5)
+                self.assertEqual(failures, [])
+
+    def test_a_corrupt_record_is_not_reported_as_a_missing_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            with TestClient(app) as client:
+                identifier = "a" * 32
+                path = Path(app.state.settings.data_dir) / "jobs" / identifier
+                path.mkdir(parents=True)
+                (path / "job.json").write_text("{not json", encoding="utf-8")
+                response = client.get(f"/api/jobs/{identifier}")
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("unreadable", response.json()["detail"])
+
     def test_local_import_rejects_a_missing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             with TestClient(self.app(directory)) as client:

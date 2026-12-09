@@ -49,6 +49,18 @@ class _BatchModel:
 
 
 class DetectorBatchTests(unittest.TestCase):
+    def test_detect_falls_back_to_hog_when_no_weights_are_configured(self):
+        class _Hog:
+            def detectMultiScale(self, frame, **kwargs):
+                return np.array([[4, 8, 20, 40]]), np.array([3.0])
+
+        detector = analysis.Detector.__new__(analysis.Detector)
+        detector.model = None
+        detector.hog = _Hog()
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        self.assertEqual(detector.detect(frame),
+                         [("person", [4, 8, 24, 48], 0.95)])
+
     def test_detect_batch_makes_one_model_call_and_preserves_classes(self):
         detector = analysis.Detector.__new__(analysis.Detector)
         detector.model = _BatchModel()

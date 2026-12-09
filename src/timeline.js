@@ -41,6 +41,22 @@ const idOK = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test
   !['__proto__', 'constructor', 'prototype'].includes(value);
 const fixed = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 
+// The analyzer emits millisecond-suffixed interval names and zero-length
+// instants for single-frame events. Normalise to the v2 `start`/`end`
+// contract and give instants a short, visible duration.
+function normalizeInterval(row, segment) {
+  if (!object(row)) return;
+  if (row.start == null && finite(row.start_ms)) row.start = row.start_ms;
+  if (row.end == null && finite(row.end_ms)) row.end = row.end_ms;
+  if (!finite(row.start) || !finite(row.end) || row.end > row.start) return;
+  row.end = Math.min(segment.end, row.start + 1200);
+  if (row.end <= row.start) row.start = Math.max(segment.start, row.end - 1);
+  if (row.end <= row.start) {
+    row.start = segment.start;
+    row.end = segment.end;
+  }
+}
+
 export function lowerBound(rows, time, key = 't') {
   let lo = 0, hi = rows.length;
   while (lo < hi) {
@@ -155,6 +171,7 @@ export function validate(data) {
       'offside','hand_ball','ball_out','fault','pass','ball_recovery','empty_space',
       'block_transition']);
     for (const ev of (s.events ?? [])) {
+      normalizeInterval(ev, s);
       if (!object(ev) || !idOK(ev.id) || eventIds.has(ev.id) ||
         !validEventKinds.has(ev.kind) || typeof ev.label !== 'string' ||
         !finite(ev.start) || !finite(ev.end) || ev.end <= ev.start ||
@@ -169,6 +186,7 @@ export function validate(data) {
     const formationIds = new Set();
     const validFormationKinds = new Set(['defense_block','attacking_block','midfield_block']);
     for (const fm of (s.formations ?? [])) {
+      normalizeInterval(fm, s);
       if (!object(fm) || !idOK(fm.id) || formationIds.has(fm.id) ||
         !validFormationKinds.has(fm.kind) || typeof fm.label !== 'string' ||
         !finite(fm.start) || !finite(fm.end) || fm.end <= fm.start ||
@@ -181,6 +199,7 @@ export function validate(data) {
     // Tactics: transitions and pattern observations
     const tacticIds = new Set();
     for (const tac of (s.tactics ?? [])) {
+      normalizeInterval(tac, s);
       if (!object(tac) || !idOK(tac.id) || tacticIds.has(tac.id) ||
         typeof tac.label !== 'string' || !finite(tac.start) || !finite(tac.end) ||
         tac.end <= tac.start || tac.start < s.start || tac.end > s.end) throw new Error('Invalid tactic.');

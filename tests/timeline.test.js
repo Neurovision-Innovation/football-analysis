@@ -126,6 +126,23 @@ test('events formations and tactics validate in segments',()=>{
   assert.throws(()=>validate(data),/Invalid event/);
 });
 
+test('analyzer start_ms intervals normalise to visible v2 spans',()=>{
+  const data=emptyTimeline('Analyzer',[1280,720],10000);
+  const s=data.segments[0];
+  s.events=[{id:'goal-1',kind:'goal',label:'Goal',start_ms:2500,end_ms:2500,
+    pitch:[[100,34]],image:[[900,300]],actors:[]}];
+  s.formations=[{id:'block-1',kind:'defense_block',label:'Defense Block',start_ms:0,end_ms:2500,
+    pitch_positions:{a:[20,20],b:[25,30],c:[30,25]},actors:[]}];
+  s.tactics=[{id:'transition-1',kind:'transition',label:'Defense to Attack',start_ms:2500,end_ms:2500,
+    pitch_positions:{},actors:[]}];
+  validate(data);
+  assert.equal(s.events[0].start,2500);
+  assert.ok(s.events[0].end>s.events[0].start);
+  assert.equal(s.formations[0].start,0);
+  assert.equal(s.formations[0].end,2500);
+  assert.ok(s.tactics[0].end>s.tactics[0].start);
+});
+
 test('radar interpolates across a 2 Hz sample gap',()=>{
   const frames=[
     {t:0,shot:0,players:{p1:{pitch:[2,2],image:[20,20]}},ball:{pitch:[3,3],image:[30,30]}},

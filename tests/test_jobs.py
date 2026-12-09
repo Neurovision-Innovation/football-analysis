@@ -1,13 +1,15 @@
 """Persistent job lifecycle: deterministic states, retry and restart recovery."""
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
 from backend.config import Settings
 from backend.errors import StaleAttempt
-from backend.jobs import FileJobRepository, Job, JobService, JobState
+from backend.jobs import (FileJobRepository, Job, JobService, JobState,
+                          UnreadableJobRecord)
 
 
 def settings(directory: str) -> Settings:
@@ -51,6 +53,51 @@ class RepositoryTests(unittest.TestCase):
             self.assertIsNone(loaded.load("c" * 32))
             loaded.delete(first.id)
             self.assertIsNone(loaded.load(first.id))
+
+    def test_concurrent_reads_never_observe_a_torn_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = FileJobRepository(Path(directory) / "data")
+            job = Job.new("d" * 32, {"filename": "race.mp4"}, {})
+            repository.save(job)
+            errors = []
+            stop = threading.Event()
+            deadline = time.time() + 0.4
+
+            def writer():
+                try:
+                    i = 0
+                    while not stop.is_set() and time.time() < deadline:
+                        job.progress = (i % 100) / 100
+                        job.message = f"frame {i}"
+                        repository.save(job)
+                        i += 1
+                except BaseException as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+            def reader():
+                try:
+                    while not stop.is_set() and time.time() < deadline:
+                        loaded = repository.load(job.id)
+                        if loaded is None or loaded.id != job.id:
+                            errors.append(AssertionError("job record vanished mid-replace"))
+                            return
+                        if [item.id for item in repository.list()] != [job.id]:
+                            errors.append(AssertionError("unexpected listing during replace"))
+                            return
+                except BaseException as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=writer),
+                       threading.Thread(target=reader),
+                       threading.Thread(target=reader)]
+            for thread in threads:
+                thread.start()
+            time.sleep(0.5)
+            stop.set()
+            for thread in threads:
+                thread.join(5)
+            self.assertEqual(errors, [])
+            self.assertEqual(repository.load(job.id).id, job.id)
 
 
 class ServiceTests(unittest.TestCase):
@@ -140,7 +187,7 @@ class ServiceTests(unittest.TestCase):
             path = repository.path("a" * 32)
             path.mkdir(parents=True)
             (path / "job.json").write_text("{not json", encoding="utf-8")
-            with self.assertRaises(ValueError):
+            with self.assertRaises(UnreadableJobRecord):
                 repository.load("a" * 32)
 
 
