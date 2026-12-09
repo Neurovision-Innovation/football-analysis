@@ -352,6 +352,11 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
 
     @app.post("/api/llm/report")
     def llm_report(options: ReportRequest):
+        # Record the caller-supplied credentials through the redacting audit
+        # log exactly as before the provider chain existed: this is the
+        # regression guard that browser keys never reach disk in plaintext.
+        audit.record("llm.report", base_url=options.provider.base_url, model=options.model,
+                     api_key=options.provider.api_key.get_secret_value())
         try:
             report, served_by = run_report(options)
         except ProviderError as exc:
