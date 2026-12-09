@@ -328,7 +328,13 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
             finally:
                 pass
         last_error: ProviderError | None = None
-        for entry in ordered_candidates(providers.load()):
+        candidates = ordered_candidates(providers.load())
+        if not candidates:
+            # Legacy direct-provider request: no registry candidates (nothing
+            # configured, or everything cooling down) — honour what the
+            # request itself supplied, without touching stored state.
+            return write_report(options), None
+        for entry in candidates:
             resolved = providers.resolve(entry)
             attempt = options.model_copy(deep=True)
             attempt.provider = resolved
