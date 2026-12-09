@@ -106,17 +106,15 @@ class ProviderRegistry:
 
     def __init__(self, settings: Settings):
         self._dir = settings.data_dir
-        self._entries: list[ProviderEntry] | None = None
 
     @property
     def path(self) -> Path:
         return self._dir / "llm-providers.json"
 
     def load(self) -> list[ProviderEntry]:
-        if self._entries is not None:
-            return [entry.model_copy() for entry in self._entries]
-        self._entries = self._read()
-        return [entry.model_copy() for entry in self._entries]
+        # Always read from disk: the server, the launcher and tests may all
+        # hold registry instances, and a cached copy hides their writes.
+        return self._read()
 
     def _read(self) -> list[ProviderEntry]:
         if not self.path.exists():
@@ -151,7 +149,6 @@ class ProviderRegistry:
         self._dir.mkdir(parents=True, exist_ok=True)
         atomic_json(self.path, {"schema": "neurovision.llm-providers", "version": 1,
                                 "providers": [entry.model_dump() for entry in entries]})
-        self._entries = list(entries)
 
     def upsert(self, entry: ProviderEntry, api_key: str | None = None) -> ProviderEntry:
         """Insert or update ``entry``; a non-empty ``api_key`` is stored protected."""

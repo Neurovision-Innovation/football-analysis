@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from threading import Lock
 from uuid import uuid4
 
@@ -33,7 +34,9 @@ from .cache import SegmentCache
 from .calibration import suggest_corners
 from .config import Settings
 from .jobs import FileJobRepository, JobService, JobState, TERMINAL, UnreadableJobRecord
-from .llm import Provider, ProviderError, ReportRequest, list_models, write_report
+from .llm import (Provider, ProviderError, ReportRequest, classify_provider_error,
+                  list_models, write_report)
+from .llm_registry import ProviderEntry, ProviderRegistry
 from .media import media_extension, safe_name
 from .security import AuditLog, BodyLimitMiddleware
 from .sources import sampled_fingerprint
@@ -111,6 +114,7 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
     audit = AuditLog(settings.data_dir / "audit.jsonl")
     worker = AnalysisWorker(service, analyzer)
     cache = SegmentCache(settings.data_dir / "cache")
+    providers = ProviderRegistry(settings)
     submission = Lock()
 
     def prepare_veo(job, report, should_cancel):
@@ -261,16 +265,101 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
             audit.record("llm.models", base_url=provider.base_url, ok=False, error=str(exc))
             raise HTTPException(502, str(exc)) from exc
 
+    class ProviderUpsert(BaseModel):
+        label: str = Field(min_length=1, max_length=80)
+        base_url: str = Field(min_length=8, max_length=400)
+        model: str = Field(default="", max_length=240)
+        enabled: bool = True
+        priority: int = Field(default=100, ge=1, le=1000)
+        api_key: str = Field(default="", max_length=4096)
+
+    QUOTA_COOLDOWN_S = 1800
+
+    def public_provider(entry: ProviderEntry) -> dict:
+        data = entry.model_dump()
+        data.pop("key_blob", None)
+        return data
+
+    def ordered_candidates(entries: list[ProviderEntry]) -> list[ProviderEntry]:
+        now = time.time()
+        return [entry for entry in sorted(
+            (item for item in entries if item.enabled),
+            key=lambda item: (item.priority, item.id))
+            if not (entry.state == "quota_exhausted"
+                    and now - entry.checked_at < QUOTA_COOLDOWN_S)]
+
+    @app.get("/api/llm/providers")
+    def llm_providers():
+        return {"providers": [public_provider(entry) for entry in providers.load()]}
+
+    @app.put("/api/llm/providers/{identifier}")
+    def llm_provider_put(identifier: str, payload: ProviderUpsert):
+        entry = ProviderEntry(id=identifier, label=payload.label, base_url=payload.base_url,
+                              model=payload.model, enabled=payload.enabled,
+                              priority=payload.priority)
+        stored = providers.upsert(entry, api_key=payload.api_key or None)
+        audit.record("llm.provider.put", id=identifier, base_url=payload.base_url)
+        return public_provider(stored)
+
+    @app.delete("/api/llm/providers/{identifier}")
+    def llm_provider_delete(identifier: str):
+        if not providers.delete(identifier):
+            raise HTTPException(404)
+        audit.record("llm.provider.delete", id=identifier)
+        return {"deleted": identifier}
+
+    def mark_provider(entry: ProviderEntry, state: str, error: str = "") -> None:
+        providers.replace_state(entry.model_copy(
+            update={"state": state, "last_error": error[:400],
+                    "checked_at": time.time()}))
+
+    def run_report(options: ReportRequest) -> tuple[dict, ProviderEntry | None]:
+        """Write the report, honouring the provider chain when requested."""
+        if options.provider_id:
+            entries = [entry for entry in providers.load() if entry.id == options.provider_id]
+            if not entries:
+                raise HTTPException(404, "The named provider is not configured.")
+            options = options.model_copy(deep=True)
+            if entries[0].model:
+                options.model = entries[0].model
+            options.provider = providers.resolve(entries[0])
+            try:
+                return write_report(options), entries[0]
+            finally:
+                pass
+        last_error: ProviderError | None = None
+        for entry in ordered_candidates(providers.load()):
+            resolved = providers.resolve(entry)
+            attempt = options.model_copy(deep=True)
+            attempt.provider = resolved
+            if entry.model:
+                attempt.model = entry.model
+            audit.record("llm.report", provider_id=entry.id, base_url=entry.base_url,
+                         model=attempt.model)
+            try:
+                report = write_report(attempt)
+            except ProviderError as exc:
+                last_error = exc
+                kind = classify_provider_error(exc)
+                mark_provider(entry, "quota_exhausted" if kind == "quota" else
+                              ("auth_error" if kind == "auth" else "error"), str(exc))
+                audit.record("llm.report", provider_id=entry.id, ok=False,
+                             state=kind, error=str(exc))
+                continue
+            mark_provider(entry, "ok")
+            return report, entry
+        raise last_error if last_error else ProviderError("No provider is configured.")
+
     @app.post("/api/llm/report")
     def llm_report(options: ReportRequest):
-        audit.record("llm.report", base_url=options.provider.base_url, model=options.model,
-                     api_key=options.provider.api_key.get_secret_value())
         try:
-            return write_report(options)
+            report, served_by = run_report(options)
         except ProviderError as exc:
-            audit.record("llm.report", base_url=options.provider.base_url, model=options.model,
-                         ok=False, error=str(exc))
+            audit.record("llm.report", ok=False, error=str(exc))
             raise HTTPException(502, str(exc)) from exc
+        if served_by is not None:
+            report["served_by"] = {"id": served_by.id, "label": served_by.label}
+        return report
 
     @app.post("/api/calibration/suggest")
     def calibration_suggest(payload: CalibrationRequest):

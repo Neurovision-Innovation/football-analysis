@@ -11,6 +11,8 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.config import Settings
+from backend.llm import ProviderError
+from backend.llm_registry import ProviderRegistry
 from backend.server import create_app
 
 
@@ -376,3 +378,132 @@ class ServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def report_ok(_provider, _resource, _payload=None):
+    """Fake OpenAI chat response for any provider."""
+    content = json.dumps({"summary": "ok", "findings": [], "limitations": []})
+    return {"choices": [{"message": {"content": content}}]}
+
+
+class ProviderRoutingTests(unittest.TestCase):
+    def app(self, directory, **env):
+        settings = Settings.from_env(root=Path(directory), env={"FOOTBALL_API_BYTES": "65536", **env})
+        return create_app(settings, analyzer=fake_analyzer)
+
+    def put(self, client, identifier, **overrides):
+        payload = {"label": "Local", "base_url": "http://127.0.0.1:8081/v1", "model": "m", **overrides}
+        return client.put(f"/api/llm/providers/{identifier}", json=payload)
+
+    def test_provider_round_trip_never_leaks_key_material(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = self.put(client, "local", api_key="sk-secret-abc")
+                self.assertEqual(response.status_code, 200)
+                body = json.dumps(response.json())
+                self.assertNotIn("sk-secret-abc", body)
+                self.assertNotIn("key_blob", body)
+                listing = client.get("/api/llm/providers")
+                self.assertEqual(listing.status_code, 200)
+                text = json.dumps(listing.json())
+                self.assertNotIn("sk-secret-abc", text)
+                self.assertNotIn("key_blob", text)
+
+    def test_auto_route_falls_through_quota_exhausted_provider(self):
+        calls = []
+
+        def fake(provider, resource, payload=None):
+            calls.append(provider.base_url)
+            if provider.base_url.endswith(":8081/v1"):
+                raise ProviderError("Provider returned HTTP 429. Check the URL, model, key and quota.")
+            return report_ok(provider, resource, payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1", base_url="http://127.0.0.1:8081/v1", priority=10)
+                self.put(client, "p2", base_url="http://127.0.0.1:8090/v1", priority=20)
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/report", json={
+                        "provider": {"base_url": "http://127.0.0.1:9/v1", "api_key": ""},
+                        "model": "m", "prompt": " analyse"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["served_by"]["id"], "p2")
+                self.assertEqual(calls, ["http://127.0.0.1:8081/v1", "http://127.0.0.1:8090/v1"])
+                states = {row["id"]: row["state"] for row in client.get("/api/llm/providers").json()["providers"]}
+                self.assertEqual(states["p1"], "quota_exhausted")
+                self.assertEqual(states["p2"], "ok")
+
+    def test_quota_cooldown_expires(self):
+        def fake(provider, resource, payload=None):
+            return report_ok(provider, resource, payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1", base_url="http://127.0.0.1:8081/v1")
+                with patch("backend.llm.provider_json",
+                           lambda p, r, payload=None: (_ for _ in ()).throw(
+                               ProviderError("Provider returned HTTP 429."))):
+                    client.post("/api/llm/report", json=self._report())
+                registry = ProviderRegistry(self._settings(Path(directory)))
+                entry = registry.load()[0]
+                self.assertEqual(entry.state, "quota_exhausted")
+                stale = entry.model_copy(update={"checked_at": time.time() - 3600})
+                registry.replace_state(stale)
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/report", json=self._report())
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["served_by"]["id"], "p1")
+
+    def test_explicit_provider_skips_the_chain(self):
+        calls = []
+
+        def fake(provider, resource, payload=None):
+            calls.append(provider.base_url)
+            raise ProviderError("Provider returned HTTP 402. Check the URL, model, key and quota.")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1", base_url="http://127.0.0.1:8081/v1", priority=10)
+                self.put(client, "p2", base_url="http://127.0.0.1:8090/v1", priority=20)
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/report", json={
+                        "provider": {"base_url": "http://127.0.0.1:9/v1", "api_key": ""},
+                        "model": "m", "prompt": "x", "provider_id": "p1"})
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(calls, ["http://127.0.0.1:8081/v1"])
+                states = {row["id"]: row["state"] for row in client.get("/api/llm/providers").json()["providers"]}
+                self.assertEqual(states["p2"], "new")
+
+    def test_all_providers_failing_returns_the_last_error(self):
+        def fake(provider, resource, payload=None):
+            raise ProviderError("The Football Studio server could not reach the provider or the request timed out.")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1", base_url="http://127.0.0.1:8081/v1")
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/report", json=self._report())
+                self.assertEqual(response.status_code, 502)
+                self.assertIn("could not reach", response.json()["detail"])
+
+    def test_unknown_provider_id_is_not_found(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/llm/report", json={
+                    "provider": {"base_url": "http://127.0.0.1:9/v1", "api_key": ""},
+                    "model": "m", "prompt": "x", "provider_id": "ghost"})
+                self.assertEqual(response.status_code, 404)
+
+    def test_delete_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1")
+                self.assertEqual(client.delete("/api/llm/providers/p1").status_code, 200)
+                self.assertEqual(client.delete("/api/llm/providers/p1").status_code, 404)
+
+    def _settings(self, root):
+        return Settings.from_env(root=root, env={})
+
+    def _report(self):
+        return {"provider": {"base_url": "http://127.0.0.1:9/v1", "api_key": ""},
+                "model": "m", "prompt": "x"}

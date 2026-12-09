@@ -43,10 +43,24 @@ class ReportRequest(BaseModel):
     evidence: list[dict] = Field(default_factory=list, max_length=120)
     frames: list[VisionFrame] = Field(default_factory=list, max_length=3)
     tactical: bool = Field(default=False)
+    provider_id: str = Field(default="", max_length=64)
 
 
 class ProviderError(Exception):
     pass
+
+
+QUOTA_MARKERS = ("insufficient_quota", "quota", "rate limit")
+
+
+def classify_provider_error(exc: ProviderError) -> str:
+    """Classify a provider failure as quota, auth or other, from its message."""
+    text = str(exc).lower()
+    if "http 429" in text or "http 402" in text or any(marker in text for marker in QUOTA_MARKERS):
+        return "quota"
+    if "http 401" in text or "http 403" in text:
+        return "auth"
+    return "other"
 
 
 class NoRedirect(HTTPRedirectHandler):
