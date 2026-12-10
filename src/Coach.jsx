@@ -1,61 +1,6 @@
 import React,{useEffect,useMemo,useState} from 'react';
-import {KINDS} from './timeline';
 import {mergeProviders,probeLocalBases} from './llmProviders';
-
-export function buildEvidence(data, segment) {
-  if (!data || !segment) return [];
-  const evidence=[];
-  const ticks=segment.frames.filter(f=>f.t>=segment.start&&f.t<segment.end);
-  const players=new Set();
-  let world=0,ball=0;
-  const speeds=new Map();
-  for (const f of ticks) {
-    for (const [id,p] of Object.entries(f.players)) {
-      players.add(id);
-      if (p.pitch && Number.isFinite(p.speed) && p.speed>=0 && (!speeds.has(id)||p.speed>speeds.get(id).speed)) {
-        speeds.set(id,{speed:p.speed,t:f.t});
-      }
-    }
-    if (Object.values(f.players).some(p=>p.pitch)) world++;
-    if (f.ball?.image||f.ball?.pitch) ball++;
-  }
-  if (ticks.length) {
-    evidence.push({id:'coverage',start_ms:segment.start,detail:
-      `Reviewed segment ${segment.title}. ${ticks.length} sampled frames, ${players.size} candidate track IDs, ${world} frames with pitch positions, ${ball} frames with a ball observation. ${data.coverage??''}`.slice(0,1500)});
-  }
-  for (const [index,[id,peak]] of [...speeds].sort((a,b)=>b[1].speed-a[1].speed).slice(0,12).entries()) {
-    const actor=data.actors[id];
-    const label=actor?.shirt!=null?`shirt ${actor.shirt}, track ${id}`:`unverified track ${id}`;
-    evidence.push({id:'speed-'+index,start_ms:peak.t, detail:
-      `Peak available calibrated speed estimate for ${label}: ${peak.speed.toFixed(1)} km/h at ${peak.t} ms. Covers observed samples in this sequence only.`});
-  }
-  for(const [index,cue] of segment.cues.slice(0,100).entries()) {
-    const name=KINDS[cue.kind]?.[0]??cue.kind;
-    evidence.push({id:'cue-'+index,start_ms:cue.start,detail:
-      `Timeline annotation (${name}), ${cue.start}—${cue.end} ms: ${cue.label}. ${cue.note??''}`.slice(0,1500)});
-  }
-  const roster=Object.entries(data.players??{});
-  for(const [index,[id,row]] of roster
-      .sort((a,b)=>(b[1].samples??0)-(a[1].samples??0)).slice(0,30).entries()) {
-    const label=data.actors[id]?.label??id;
-    const bits=[`${row.samples} samples`];
-    if(row.minutes!=null)bits.push(`${row.minutes.toFixed(2)} min on segment`);
-    if(row.distance_m!=null)bits.push(`${row.distance_m.toFixed(1)} m calibrated distance`);
-    else if(row.distance_px!=null)bits.push(`${row.distance_px.toFixed(0)} px image-space distance`);
-    if(row.top_speed_kmh!=null)bits.push(`peak ${row.top_speed_kmh.toFixed(1)} km/h`);
-    if(row.team)bits.push(`team ${row.team}`);
-    if(row.formation_role)bits.push(`role ${row.formation_role}`);
-    evidence.push({id:'player-'+index,start_ms:row.first_ms??0,detail:
-      `Analyzer report for ${label}: ${bits.join(', ')} (avg confidence ${row.avg_confidence??'n/a'}).`.slice(0,1500)});
-  }
-  if(Array.isArray(data.landmarks)&&data.landmarks.length) {
-    evidence.push({id:'landmarks',start_ms:segment.start,detail:
-      `${data.landmarks.length} landmarks available: `+data.landmarks.slice(0,12)
-        .map(l=>`${l.label}${l.pitch?' (pitch '+l.pitch.map(n=>Math.round(n)).join(',')+')':''}`).join('; ')+'.'
-        .slice(0,1500)});
-  }
-  return evidence;
-}
+import {buildEvidence} from './evidence';
 
 const STATE_BADGE={ok:' · ready',quota_exhausted:' · quota cooldown',auth_error:' · key error',
   error:' · error',needs_key:' · key needed'};
