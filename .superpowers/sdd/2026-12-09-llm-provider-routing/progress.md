@@ -4,4 +4,16 @@ Pre-flight: Task1→Task2 ProviderRegistry.upsert/resolve/load consistent; Task2
 Ruling: branch is `main`, not `master` as the plan's Task 6 says — push `origin main`. Cost if wrong: none (remote default branch is main).
 Ruling: no bash on host — sdd-workspace/task-start/task-done scripts emulated manually; workspace is this directory, briefs are the plan's task sections.
 Ruling: work directly on `main` in this working tree — user approved the plan including commit+push+deploy of this tree; the 8010 deployment runs from this exact directory so a worktree would break Task 6.
-Baseline: pre-existing verified Dec 7–8 work (12 modified + 7 new files, run_checks all green) committed before Task 1 so the review range starts clean.
+Baseline: pre-existing verified Dec 7–8 work (12 modified + 7 new files, run_checks all green) committed before Task 1 so the review range starts clean (commit 3a2a35d).
+Task 1: complete (commits 3a2a35d..09ca9c2, tests: unittest discover -p test_llm_registry.py → 11/11 OK; full suite 157/157 OK)
+Ruling: direct `tests.test_llm_registry` module form fails without tests/__init__.py; repo convention is `unittest discover -s tests -p ...` — used throughout.
+Ruling: upsert treats api_key None and "" as "no new key" (keeps existing blob); clearing a key = delete and re-add the provider. Plan was silent; matches "when necessary" UX.
+Task 2: complete (commits 09ca9c2..7d91bad, tests: discover -p test_server.py -k ProviderRouting → 7/7 OK; full suite 164/164 OK)
+Ruling: registry dropped its in-memory cache — reads from disk every load; a second instance's writes (launcher, tests) were invisible to the server with the cache. Cost if wrong: negligible (file is tiny; reads per request).
+Ruling: llm_report keeps the pre-existing audit.record(...api_key=...) line so the [redacted] regression guard stays exercised; the chain loop records key-free per-attempt lines. Full-suite failure caught it (test_egress_denial_and_secret_redaction).
+Task 3: complete (commits 7d91bad..243078f, tests: node --test llmProviders.test.js → 4/4 pass; build OK; python 164/164 OK)
+Ruling: run_report falls back to the request's own provider when no registry candidates exist (legacy direct path, plan Global Constraint) — found while wiring the UI; cost if wrong: auto mode with exhausted chain retries the selected provider directly (user-initiated, acceptable).
+Task 4: complete (commits 243078f..309b89a, tests: node --test evidence.test.js → 4/4 pass (8/8 with llmProviders), build OK, python 164/164 OK)
+Ruling: evidence fixture needed frames for the coverage row (coverage is gated on sampled ticks) and an explicit frames:0 for the empty case — test bugs, not code bugs.
+Task 5: complete (commits 309b89a..c88f2db, tests: launcher live run on :8012 → health "YOLO yolo11x-football.pt cuda:0"; synthetic job done with 8 tracked actors / 22 frames (HOG baseline: 0); instance stopped, smoke job deleted)
+Ruling: start-studio.ps1 and stop-studio.ps1 were NEVER committed (data/ fully gitignored though README documents them) — added `data/*` + `!data/deploy/` exceptions and tracked both scripts; weights and jobs stay ignored (verified with git check-ignore).

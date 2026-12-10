@@ -54,10 +54,12 @@ Cite specific evidence (events, formations, player tracks) for each finding.`;
 
   async function loadModels(candidateBases) {
     for(const candidate of candidateBases) {
+      const body=chosen.fromRegistry&&!key.trim()
+        ?{provider_id:chosen.kind}
+        :{base_url:candidate,api_key:key};
       try{
         const response=await fetch('/api/llm/models',{method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({base_url:candidate,api_key:key})});
+          headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
         const result=await response.json();
         if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'Check the provider fields.');
         setModels(result.models);
@@ -121,13 +123,16 @@ Cite specific evidence (events, formations, player tracks) for each finding.`;
 
   // Configured providers expose their model catalogue automatically; a custom
   // provider loads as soon as a base URL is present (debounced for typing).
+  // Key-requiring manual providers (NIM, OpenRouter, custom) wait for a key —
+  // probing them keyless just burns a failed request on every panel open.
   const autoBase=effectiveBase;
+  const probeAllowed=chosen.fromRegistry||chosen.kind==='local'||key.trim().length>0;
   useEffect(()=>{
-    if(hidden||busy)return;
+    if(hidden||busy||!probeAllowed)return;
     if(!autoBase)return;
     const timer=setTimeout(()=>send('models'),450);
     return ()=>clearTimeout(timer);
-  },[selectedKey,autoBase,available,hidden]);
+  },[selectedKey,autoBase,available,hidden,probeAllowed]);
   return <section className="card analysis" hidden={hidden}>
     <div className="panel-title"><div><h2>Coach with an LLM</h2><p>{evidence.length?
       evidence.length+' evidence items from the selected sequence':'No timeline evidence yet. Ask for an analysis plan.'}</p></div></div>

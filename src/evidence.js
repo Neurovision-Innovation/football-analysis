@@ -6,8 +6,8 @@ import {KINDS} from './timeline.js';
 
 const TOTAL_CAP = 120;
 const EVENT_CAP = 40;
-const BLOCK_CAP = 15;
-const TRANSITION_CAP = 15;
+const BLOCK_CAP = 40;
+const TRANSITION_CAP = 40;
 
 // Evenly sample ``items`` down to ``cap`` entries, preserving spread.
 function sampleEvenly(items, cap) {
@@ -67,7 +67,14 @@ export function buildEvidence(data, segment) {
         .map(l=>`${l.label}${l.pitch?' (pitch '+l.pitch.map(n=>Math.round(n)).join(',')+')':''}`).join('; ')+'.'
         .slice(0,1500)});
   }
-  for(const [index,event] of sampleEvenly(segment.events, EVENT_CAP).entries()) {
+  // Proportional budgets so detector events, blocks, transitions and the
+  // coach's own cues all survive on a saturated timeline: events 40%,
+  // formations 15%, tactics 15%, cues take the remaining headroom.
+  const budget=Math.max(0,TOTAL_CAP-evidence.length);
+  const eventRows=sampleEvenly(segment.events, Math.min(EVENT_CAP, Math.ceil(budget*0.4)));
+  const blockRows=sampleEvenly(segment.formations, Math.min(BLOCK_CAP, Math.ceil(budget*0.15)));
+  const tacticRows=sampleEvenly(segment.tactics, Math.min(TRANSITION_CAP, Math.ceil(budget*0.15)));
+  for(const [index,event] of eventRows.entries()) {
     const label=event.label??event.kind??'event';
     const bits=[`${label}${event.kind?` (${event.kind})`:''}`];
     if(event.start_ms!=null)bits.push(`${event.start_ms}—${event.end_ms??event.start_ms} ms`);
@@ -76,18 +83,22 @@ export function buildEvidence(data, segment) {
     evidence.push({id:'event-'+index,start_ms:event.start_ms??segment.start,detail:
       `Detected event: ${bits.join(', ')}. Heuristic detector output; review before use.`.slice(0,1500)});
   }
-  for(const [index,block] of sampleEvenly(segment.formations, BLOCK_CAP).entries()) {
+  for(const [index,block] of blockRows.entries()) {
+    const name=block.label??block.kind??'block';
     evidence.push({id:'formation-'+index,start_ms:block.start_ms??segment.start,detail:
-      `Formation block: ${block.label??block.kind??'block'}, ${block.start_ms??'?'}—${block.end_ms??'?'} ms.`
-        .slice(0,1500)});
+      (`Formation block: ${name} (${block.kind??'unknown kind'}), `
+        +`${block.start_ms??'?'}—${block.end_ms??'?'} ms.`).slice(0,1500)});
   }
-  for(const [index,tactic] of sampleEvenly(segment.tactics, TRANSITION_CAP).entries()) {
+  for(const [index,tactic] of tacticRows.entries()) {
+    const name=tactic.label??tactic.kind??'transition';
+    const shape=tactic.from_block&&tactic.to_block
+      ?` from ${tactic.from_block} to ${tactic.to_block}`:'';
     evidence.push({id:'tactic-'+index,start_ms:tactic.start_ms??segment.start,detail:
-      `Formation transition: ${tactic.label??tactic.kind??'transition'}, ${tactic.start_ms??'?'}—${tactic.end_ms??'?'} ms.`
-        .slice(0,1500)});
+      (`Formation transition: ${name}${shape}, `
+        +`${tactic.start_ms??'?'}—${tactic.end_ms??'?'} ms. ${tactic.note??''}`).slice(0,1500)});
   }
-  const cueBudget=Math.max(0,TOTAL_CAP-evidence.length);
-  for(const [index,cue] of sampleEvenly(segment.cues, Math.min(cueBudget, 100)).entries()) {
+  const cueCap=Math.max(0,TOTAL_CAP-evidence.length);
+  for(const [index,cue] of sampleEvenly(segment.cues, Math.min(cueCap, 100)).entries()) {
     const name=KINDS[cue.kind]?.[0]??cue.kind;
     evidence.push({id:'cue-'+index,start_ms:cue.start,detail:
       `Timeline annotation (${name}), ${cue.start}—${cue.end} ms: ${cue.label}. ${cue.note??''}`.slice(0,1500)});

@@ -50,16 +50,26 @@ class ProviderError(Exception):
     pass
 
 
-QUOTA_MARKERS = ("insufficient_quota", "quota", "rate limit")
+QUOTA_MARKERS = ("insufficient_quota", "rate limit")
 
 
 def classify_provider_error(exc: ProviderError) -> str:
-    """Classify a provider failure as quota, auth or other, from its message."""
+    """Classify a provider failure as quota, auth or other, from its message.
+
+    The status code wins over text markers: the generic HTTP message must
+    never turn a wrong key (401) into a 30-minute quota cooldown.
+    """
     text = str(exc).lower()
-    if "http 429" in text or "http 402" in text or any(marker in text for marker in QUOTA_MARKERS):
+    match = re.search(r"http (\d{3})", text)
+    if match:
+        code = int(match.group(1))
+        if code in (429, 402):
+            return "quota"
+        if code in (401, 403):
+            return "auth"
+        return "other"
+    if any(marker in text for marker in QUOTA_MARKERS):
         return "quota"
-    if "http 401" in text or "http 403" in text:
-        return "auth"
     return "other"
 
 
@@ -103,7 +113,7 @@ def provider_json(provider, resource, payload=None):
         with opener.open(request, timeout=90 if body is not None else 12) as result:
             raw = result.read(API_LIMIT + 1)
     except HTTPError as exc:
-        raise ProviderError(f"Provider returned HTTP {exc.code}. Check the URL, model, key and quota.") from exc
+        raise ProviderError(f"Provider returned HTTP {exc.code}. Check the URL, model and key.") from exc
     except (TimeoutError, URLError) as exc:
         raise ProviderError("The Football Studio server could not reach the provider or the request timed out.") from exc
     if len(raw) > API_LIMIT:

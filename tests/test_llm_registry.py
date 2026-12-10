@@ -148,3 +148,67 @@ class DpapiSmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from threading import Thread
+
+
+class ProviderRegistryConcurrencyTests(unittest.TestCase):
+    def test_concurrent_upserts_do_not_lose_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = ProviderRegistry(make_settings(Path(tmp)))
+            errors = []
+
+            def writer(index):
+                try:
+                    for round_ in range(20):
+                        registry.upsert(ProviderEntry(
+                            id=f"p{index}", label=f"W{index}",
+                            base_url=f"http://127.0.0.1:{8000 + index}/v1",
+                            priority=round_ % 3 + 1))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [Thread(target=writer, args=(i,)) for i in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(len(registry.load()), 6)
+
+    def test_replace_state_updates_status_without_reverting_concurrent_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = ProviderRegistry(make_settings(Path(tmp)))
+            entry = ProviderEntry(id="p1", label="First", base_url="http://127.0.0.1:8081/v1")
+            stored = registry.upsert(entry, api_key="k1")
+            # A concurrent rename happens after the chain captured `stored`.
+            registry.upsert(ProviderEntry(id="p1", label="Renamed",
+                                          base_url="http://127.0.0.1:8081/v1"),
+                            api_key="k1")
+            registry.replace_state(stored.model_copy(update={
+                "state": "ok", "last_error": "", "checked_at": 123.0}))
+            current = registry.load()[0]
+            self.assertEqual(current.label, "Renamed")
+            self.assertEqual(current.state, "ok")
+            self.assertEqual(current.checked_at, 123.0)
+
+    def test_shared_tmp_file_is_not_used(self):
+        from backend import storage
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "doc.json"
+            first, second = [], []
+
+            def write(payload, sink):
+                storage.atomic_json(target, payload)
+                sink.append(True)
+
+            threads = [Thread(target=write, args=({"n": i}, first if i % 2 else second))
+                       for i in range(40)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIn("n", data)
+            leftovers = [p.name for p in Path(tmp).iterdir() if p.suffix == ".tmp"]
+            self.assertEqual(leftovers, [], "tmp files must be cleaned up")

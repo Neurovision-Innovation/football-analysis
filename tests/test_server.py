@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from backend.config import Settings
 from backend.llm import ProviderError
-from backend.llm_registry import ProviderRegistry
+from backend.llm_registry import ProviderEntry, ProviderRegistry
 from backend.server import create_app
 
 
@@ -507,3 +507,76 @@ class ProviderRoutingTests(unittest.TestCase):
     def _report(self):
         return {"provider": {"base_url": "http://127.0.0.1:9/v1", "api_key": ""},
                 "model": "m", "prompt": "x"}
+
+    def test_unreadable_stored_key_does_not_break_the_chain(self):
+        def fake(provider, resource, payload=None):
+            return report_ok(provider, resource, payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1", base_url="http://127.0.0.1:8081/v1", priority=10)
+                self.put(client, "p2", base_url="http://127.0.0.1:8090/v1", priority=20)
+                registry = ProviderRegistry(self._settings(Path(directory)))
+                # Corrupt p1's blob directly on disk.
+                raw = json.loads(registry.path.read_text(encoding="utf-8"))
+                for row in raw["providers"]:
+                    if row["id"] == "p1":
+                        row["key_blob"] = "bm90LWRwYXBpLWJ5dGVz"
+                registry.path.write_text(json.dumps(raw), encoding="utf-8")
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/report", json=self._report())
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["served_by"]["id"], "p2")
+                states = {row["id"]: row["state"] for row in
+                          client.get("/api/llm/providers").json()["providers"]}
+                self.assertEqual(states["p1"], "error")
+
+    def test_request_provider_is_the_final_fallback_after_chain_failures(self):
+        def fake(provider, resource, payload=None):
+            if provider.base_url == "http://127.0.0.1:9001/v1":
+                return report_ok(provider, resource, payload)
+            raise ProviderError("Provider returned HTTP 429. Check the URL, model and key.")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "p1", base_url="http://127.0.0.1:8081/v1")
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/report", json={
+                        "provider": {"base_url": "http://127.0.0.1:9001/v1", "api_key": "direct"},
+                        "model": "m", "prompt": "x"})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("served_by", response.json())
+
+    def test_models_endpoint_resolves_the_stored_key(self):
+        captured = {}
+
+        def fake(provider, resource, payload=None):
+            captured["base"] = provider.base_url
+            captured["key"] = provider.api_key.get_secret_value()
+            return {"data": [{"id": "m1", "status": None}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                self.put(client, "nim", label="NVIDIA NIM",
+                         base_url="https://integrate.api.nvidia.com/v1",
+                         api_key="nvapi-stored-secret")
+                with patch("backend.llm.provider_json", fake):
+                    response = client.post("/api/llm/models", json={"provider_id": "nim"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["models"], [{"id": "m1", "status": None}])
+                self.assertEqual(captured["key"], "nvapi-stored-secret")
+                self.assertEqual(captured["base"], "https://integrate.api.nvidia.com/v1")
+
+    def test_models_endpoint_unknown_provider_id_is_not_found(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/llm/models", json={"provider_id": "ghost"})
+                self.assertEqual(response.status_code, 404)
+
+    def test_models_endpoint_still_accepts_a_direct_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with TestClient(self.app(directory)) as client:
+                response = client.post("/api/llm/models", json={
+                    "base_url": "http://127.0.0.1:8081/v1", "api_key": ""})
+                self.assertNotEqual(response.status_code, 422)
+                self.assertNotEqual(response.status_code, 404)

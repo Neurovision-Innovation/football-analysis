@@ -257,8 +257,25 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
                                 status_code=403)
         return await call_next(request)
 
+    class ModelsRequest(BaseModel):
+        base_url: str = ""
+        api_key: str = Field(default="", max_length=4096)
+        provider_id: str = Field(default="", max_length=64)
+
     @app.post("/api/llm/models")
-    def llm_models(provider: Provider):
+    def llm_models(request: ModelsRequest):
+        if request.provider_id:
+            entries = [entry for entry in providers.load() if entry.id == request.provider_id]
+            if not entries:
+                raise HTTPException(404, "The named provider is not configured.")
+            try:
+                provider = providers.resolve(entries[0])
+            except ProviderError as exc:
+                raise HTTPException(502, str(exc)) from exc
+        elif len(request.base_url) >= 8:
+            provider = Provider(base_url=request.base_url[:400], api_key=request.api_key)
+        else:
+            raise HTTPException(422, "Send the provider base URL or a configured provider_id.")
         try:
             return {"models": list_models(provider)}
         except ProviderError as exc:
@@ -328,21 +345,15 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
             finally:
                 pass
         last_error: ProviderError | None = None
-        candidates = ordered_candidates(providers.load())
-        if not candidates:
-            # Legacy direct-provider request: no registry candidates (nothing
-            # configured, or everything cooling down) — honour what the
-            # request itself supplied, without touching stored state.
-            return write_report(options), None
-        for entry in candidates:
-            resolved = providers.resolve(entry)
-            attempt = options.model_copy(deep=True)
-            attempt.provider = resolved
-            if entry.model:
-                attempt.model = entry.model
-            audit.record("llm.report", provider_id=entry.id, base_url=entry.base_url,
-                         model=attempt.model)
+        for entry in ordered_candidates(providers.load()):
             try:
+                resolved = providers.resolve(entry)
+                attempt = options.model_copy(deep=True)
+                attempt.provider = resolved
+                if entry.model:
+                    attempt.model = entry.model
+                audit.record("llm.report", provider_id=entry.id, base_url=entry.base_url,
+                             model=attempt.model)
                 report = write_report(attempt)
             except ProviderError as exc:
                 last_error = exc
@@ -354,7 +365,11 @@ def create_app(settings: Settings | None = None, analyzer=analyze) -> FastAPI:
                 continue
             mark_provider(entry, "ok")
             return report, entry
-        raise last_error if last_error else ProviderError("No provider is configured.")
+        # Legacy direct-provider request: the chain is empty (nothing
+        # configured or everything cooling down) or every candidate failed —
+        # honour what the request itself supplied, without touching stored
+        # state. A raise here is the 502 the caller maps.
+        return write_report(options), None
 
     @app.post("/api/llm/report")
     def llm_report(options: ReportRequest):

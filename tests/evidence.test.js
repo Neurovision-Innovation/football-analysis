@@ -1,4 +1,4 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildEvidence } from '../src/evidence.js';
@@ -14,12 +14,14 @@ function makeTimeline({ cues = 0, events = 0, formations = 0, tactics = 0, frame
       start_ms: i * 10, end_ms: i * 10 + 4, confidence: 0.5,
     })),
     formations: Array.from({ length: formations }, (_, i) => ({
-      id: 'block-' + i, kind: 'defensive_block', label: 'Defensive Block',
+      id: 'block-' + i, kind: 'defense_block', label: 'Defensive Block',
       start_ms: i * 100, end_ms: i * 100 + 90,
     })),
     tactics: Array.from({ length: tactics }, (_, i) => ({
       id: 'transition-' + i, kind: 'transition', label: 'Defensive Block to Attacking Block',
       start_ms: i * 150, end_ms: i * 150 + 100,
+      from_block: 'defense_block', to_block: 'attacking_block',
+      note: 'Team shifted from Defense Block to Attacking Block.',
     })),
     frames: frames
       ? [
@@ -65,9 +67,24 @@ test('formation and tactic rows describe blocks and transitions', () => {
   const block = rows.find((row) => row.id === 'formation-0');
   assert.ok(block);
   assert.match(block.detail, /Defensive Block/);
+  assert.match(block.detail, /defense_block/);
   const transition = rows.find((row) => row.id === 'tactic-0');
   assert.ok(transition);
-  assert.match(transition.detail, /to /);
+  assert.match(transition.detail, /defense_block/);
+  assert.match(transition.detail, /attacking_block/);
+  assert.match(transition.detail, /from .* to /i);
+});
+
+test('caps match the plan: at most 40 events, formations and tactics rows', () => {
+  const data = makeTimeline({ cues: 0, events: 5000, formations: 100, tactics: 60 });
+  const rows = buildEvidence(data, data.segments[0]);
+  assert.ok(rows.filter((row) => row.id.startsWith('event-')).length <= 40);
+  assert.ok(rows.filter((row) => row.id.startsWith('formation-')).length <= 40);
+  assert.ok(rows.filter((row) => row.id.startsWith('tactic-')).length <= 40);
+  assert.ok(rows.length <= 120);
+  assert.ok(rows.some((row) => row.id.startsWith('event-')));
+  assert.ok(rows.some((row) => row.id.startsWith('formation-')));
+  assert.ok(rows.some((row) => row.id.startsWith('tactic-')));
 });
 
 test('empty and legacy timelines produce no rows and never crash', () => {

@@ -14,6 +14,7 @@ import ctypes
 import json
 import sys
 from pathlib import Path
+from threading import RLock
 
 from pydantic import BaseModel, Field
 
@@ -106,6 +107,10 @@ class ProviderRegistry:
 
     def __init__(self, settings: Settings):
         self._dir = settings.data_dir
+        # Read-modify-write cycles (upsert, replace_state, delete) need one
+        # lock per registry: FastAPI serves these sync endpoints on a
+        # threadpool, exactly the race the job store once had.
+        self._lock = RLock()
 
     @property
     def path(self) -> Path:
@@ -152,37 +157,54 @@ class ProviderRegistry:
 
     def upsert(self, entry: ProviderEntry, api_key: str | None = None) -> ProviderEntry:
         """Insert or update ``entry``; a non-empty ``api_key`` is stored protected."""
-        stored = entry.model_copy()
-        existing = {item.id: item for item in self.load()}
-        if api_key is None or api_key == "":
-            if stored.key_blob is None:
-                stored.key_blob = existing.get(stored.id, stored).key_blob
-        elif _dpapi_available():
-            blob = dpapi_protect(api_key.encode("utf-8"))
-            stored.key_blob = base64.b64encode(blob).decode("ascii")
-            stored.state = "new" if stored.state == _NEEDS_KEY else stored.state
-        else:
-            stored.key_blob = None
-            stored.state = _NEEDS_KEY
-            stored.last_error = ("The API key was not stored: DPAPI is only available "
-                                 "on Windows. Enter it again in this session.")
-        rows = [item for item in self.load() if item.id != stored.id]
-        rows.append(stored)
-        self._write(rows)
-        return stored.model_copy()
+        with self._lock:
+            stored = entry.model_copy()
+            existing = {item.id: item for item in self._read()}
+            if api_key is None or api_key == "":
+                if stored.key_blob is None:
+                    stored.key_blob = existing.get(stored.id, stored).key_blob
+            elif _dpapi_available():
+                blob = dpapi_protect(api_key.encode("utf-8"))
+                stored.key_blob = base64.b64encode(blob).decode("ascii")
+                stored.state = "new" if stored.state == _NEEDS_KEY else stored.state
+            else:
+                stored.key_blob = None
+                stored.state = _NEEDS_KEY
+                stored.last_error = ("The API key was not stored: DPAPI is only available "
+                                     "on Windows. Enter it again in this session.")
+            rows = [item for item in self._read() if item.id != stored.id]
+            rows.append(stored)
+            self._write(rows)
+            return stored.model_copy()
 
     def delete(self, identifier: str) -> bool:
-        rows = self.load()
-        remaining = [item for item in rows if item.id != identifier]
-        if len(remaining) == len(rows):
-            return False
-        self._write(remaining)
-        return True
+        with self._lock:
+            rows = self._read()
+            remaining = [item for item in rows if item.id != identifier]
+            if len(remaining) == len(rows):
+                return False
+            self._write(remaining)
+            return True
 
     def replace_state(self, entry: ProviderEntry) -> None:
-        """Persist a routing outcome (state, last_error, checked_at)."""
-        rows = [item if item.id != entry.id else entry for item in self.load()]
-        self._write(rows)
+        """Persist a routing outcome without reverting concurrent edits.
+
+        Only ``state``, ``last_error`` and ``checked_at`` come from the
+        captured entry; label, URL, model, key and priority always come from
+        the current stored record.
+        """
+        with self._lock:
+            rows = self._read()
+            written = False
+            for index, item in enumerate(rows):
+                if item.id == entry.id:
+                    rows[index] = item.model_copy(update={
+                        "state": entry.state, "last_error": entry.last_error[:400],
+                        "checked_at": entry.checked_at})
+                    written = True
+                    break
+            if written:
+                self._write(rows)
 
     def resolve(self, entry: ProviderEntry) -> Provider:
         """Return the request ``Provider`` for ``entry`` (key decrypted)."""

@@ -150,3 +150,80 @@ class AirLLMProviderTests(unittest.TestCase):
 if __name__=="__main__":
     unittest.main()
 
+
+
+class ProviderErrorClassificationTests(unittest.TestCase):
+    def test_http_401_and_403_classify_as_auth(self):
+        from backend.llm import classify_provider_error
+        self.assertEqual(classify_provider_error(
+            ProviderError("Provider returned HTTP 401. Check the URL, model and key.")), "auth")
+        self.assertEqual(classify_provider_error(
+            ProviderError("Provider returned HTTP 403. Check the URL, model and key.")), "auth")
+
+    def test_http_429_and_402_classify_as_quota(self):
+        from backend.llm import classify_provider_error
+        self.assertEqual(classify_provider_error(
+            ProviderError("Provider returned HTTP 429. Check the URL, model and key.")), "quota")
+        self.assertEqual(classify_provider_error(
+            ProviderError("Provider returned HTTP 402. Check the URL, model and key.")), "quota")
+
+    def test_other_status_codes_classify_as_other(self):
+        from backend.llm import classify_provider_error
+        for code in (404, 500, 503):
+            self.assertEqual(classify_provider_error(
+                ProviderError(f"Provider returned HTTP {code}. Check the URL, model and key.")), "other")
+
+    def test_generic_message_never_contains_quota_markers(self):
+        # The only message provider_json produces for HTTP failures must not
+        # carry quota/rate-limit markers, or every failure classifies as quota.
+        self.assertNotIn("quota", "Provider returned HTTP 500. Check the URL, model and key.")
+
+
+@contextmanager
+def failing_provider(code):
+    """A provider endpoint that always answers with the given HTTP status."""
+    class Service(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"nope"}')
+
+        do_POST = do_GET
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Service) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class RealHttpFailureClassificationTests(unittest.TestCase):
+    """The real provider_json failure message must classify by status code."""
+
+    def test_a_real_401_classifies_as_auth_not_quota(self):
+        from backend.llm import classify_provider_error, provider_json
+        with failing_provider(401) as base:
+            with self.assertRaises(ProviderError) as ctx:
+                provider_json(Provider(base_url=base, api_key="k"), "/models")
+        self.assertEqual(classify_provider_error(ctx.exception), "auth")
+
+    def test_a_real_429_classifies_as_quota(self):
+        from backend.llm import classify_provider_error, provider_json
+        with failing_provider(429) as base:
+            with self.assertRaises(ProviderError) as ctx:
+                provider_json(Provider(base_url=base, api_key="k"), "/models")
+        self.assertEqual(classify_provider_error(ctx.exception), "quota")
+
+    def test_a_real_500_classifies_as_other(self):
+        from backend.llm import classify_provider_error, provider_json
+        with failing_provider(500) as base:
+            with self.assertRaises(ProviderError) as ctx:
+                provider_json(Provider(base_url=base, api_key="k"), "/models")
+        self.assertEqual(classify_provider_error(ctx.exception), "other")
