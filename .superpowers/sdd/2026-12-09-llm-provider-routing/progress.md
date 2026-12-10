@@ -17,3 +17,13 @@ Task 4: complete (commits 243078f..309b89a, tests: node --test evidence.test.js 
 Ruling: evidence fixture needed frames for the coverage row (coverage is gated on sampled ticks) and an explicit frames:0 for the empty case — test bugs, not code bugs.
 Task 5: complete (commits 309b89a..c88f2db, tests: launcher live run on :8012 → health "YOLO yolo11x-football.pt cuda:0"; synthetic job done with 8 tracked actors / 22 frames (HOG baseline: 0); instance stopped, smoke job deleted)
 Ruling: start-studio.ps1 and stop-studio.ps1 were NEVER committed (data/ fully gitignored though README documents them) — added `data/*` + `!data/deploy/` exceptions and tracked both scripts; weights and jobs stay ignored (verified with git check-ignore).
+Task 6 (gate+docs): complete — run_checks all six ok; verification-evidence.md appended (commit e1c79f2).
+Final review: fresh subagent reviewer on the whole branch (ses_da2871e2cffeTl4E3GRJrubYsL), verdict fix-first.
+Final: fixed #1 status-code classification — RealHttpFailureClassificationTests RED→GREEN (401→auth not quota), suite 179/179 py + 38/38 node.
+Final: fixed #2 registry locking + unique temp names + merge-only replace_state — ProviderRegistryConcurrencyTests RED→GREEN.
+Final: fixed #3 unreadable blob falls through — test_unreadable_stored_key_does_not_break_the_chain RED→GREEN.
+Final: fixed #4 request provider as final fallback — test_request_provider_is_the_final_fallback_after_chain_failures RED→GREEN.
+Final: fixed #5 evidence content (kind, from_block/to_block, note; proportional budgets) — evidence tests RED→GREEN. Ruling: plan's "team/line counts" content does not exist in the analyzer payload (blocks emit empty actors); rows carry every field the analyzer produces. Cost if wrong: LLM sees block kinds and transitions, not team attribution — acceptable until team classification improves.
+Final: fixed #6 stored-key model listing — test_models_endpoint_resolves_the_stored_key RED→GREEN; Coach probe discipline included (key-requiring manual providers wait for a key).
+Final: Ruling: test scaffolding reset p1's priority via full-entry upsert (found while fixing #3) — partial-update clobbering is reviewer #7 (Minor, deferred); the deployed UI always sends complete payloads.
+Deferred minors (reviewer #7-#11): PUT over-long id → 500 not 422 and PUT resets status; landmarks truncation precedence no-op; auto-probe fires on keystrokes for remote bases; keyless remote entries pass empty keys (401 instead of the needs_key error). All low-impact on the deployed UI; partner decides.
