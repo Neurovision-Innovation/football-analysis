@@ -346,3 +346,44 @@ features were gated on evidence the run never had.
   today. Uncalibrated traces/possession/passes are honest image-space
   estimates with reduced confidence.
 - Real Veo footage, GPU latency and multi-tenant gates remain unverified.
+
+
+## 2026-12-09/10 — LLM provider registry, auto-routing, evidence enrichment, football-tuned YOLO
+
+### Implemented
+
+- `backend/llm_registry.py`: persistent provider registry with DPAPI-encrypted
+  API keys (`data/llm-providers.json`, user-scope `CryptProtectData`); keys
+  never persist on non-Windows hosts (`needs_key` state, honest error).
+- `backend/server.py`: `GET/PUT/DELETE /api/llm/providers`, and provider
+  auto-routing in `POST /api/llm/report` — enabled providers tried by
+  priority; HTTP 429/402 (and quota/rate-limit text) marks a 30-minute
+  cooldown and falls through; every answer reports `served_by`; legacy
+  direct-provider requests still work when nothing is configured.
+- `src/Coach.jsx` + `src/llmProviders.js`: registry-driven provider list with
+  state badges, save-to-registry with key storage, automatic-chain toggle,
+  served-by attribution, and local model discovery probing 8081 then 8080
+  (the deployed llama-server listens on 8080).
+- `src/evidence.js`: `buildEvidence` now feeds timeline `events`,
+  `formations` and `tactics` rows to the LLM (previously only cues, speeds,
+  players and landmarks) with a hard 120-row cap and even sampling.
+- `data/deploy/start-studio.ps1` + `stop-studio.ps1`: committed for the first
+  time (`data/` was fully ignored though README documents them), preferring
+  `yolo11x-football.pt` → `yolo11n-football-ball.pt` → `yolo11n.pt`, with
+  image size 512 for the x-model to leave VRAM for the co-resident LLM.
+
+### Verification executed
+
+- `tools/run_checks.py`: all six gates ok (python-tests 164+registry/evidence
+  additions, node-tests 37, build, cli-analysis, manifest).
+- Registry: 11 unit tests including plaintext-never-on-disk, malformed-blob
+  error, non-Windows degradation, corrupt-file quarantine.
+- Routing: 7 HTTP tests — quota fall-through with state transitions, cooldown
+  expiry, explicit `provider_id` bypass, all-fail 502 with last error, unknown
+  id 404, key-material never in any response (audit redaction guard kept).
+- Evidence: 4 node tests — 120-row cap on a 10k-cue/5k-event fixture, family
+  coverage, event/formation/tactic row content, legacy-timeline tolerance.
+- Football-tuned YOLO on this host: launcher `-Port 8012` health reports
+  `YOLO yolo11x-football.pt cuda:0`; synthetic fixture job reached `done`
+  with 8 tracked actors across 22 frames (HOG baseline: none); smoke job and
+  source deleted afterwards.
