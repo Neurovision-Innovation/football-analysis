@@ -4,6 +4,8 @@ dist/
 __pycache__/
 *.pyc
 data/
+!data/deploy/
+!data/deploy/**
 reports/
 .env
 .env.*
